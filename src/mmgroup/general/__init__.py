@@ -55,8 +55,16 @@ The current implementation should be considered as
 Class ``Random_Subgroup`` in this module implements a simple
 random generator for generating pseudorandom elements of a
 group given by generators.
+
+Functions ``set_n_processes`` and ``get_n_processes`` in this module
+control the number of processes used by functions in this module that
+can run in parallel (so far, methods ``conjugate`` and ``centralizer``
+of class ``Gx0Subgroup``). The default is one process.
 """
 
 from mmgroup.general.orbit_lin2 import Orbit_Lin2
 from mmgroup.general.orbit_lin2 import Orbit_Elem2
 from mmgroup.general.orbit_lin2 import Random_Subgroup
+from mmgroup.general.gx0_subgroup import Gx0Subgroup, SearchLimitExceeded
+from mmgroup.general.straight_line_program import StraightLineProgram
+from mmgroup.general.parallel import set_n_processes, get_n_processes

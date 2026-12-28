@@ -430,6 +430,10 @@ of the Griess algebra.
 Computations in general groups
 =============================================================
 
+
+Groups represented by Matrices over GF(2)
+-----------------------------------------
+
 .. automodule:: mmgroup.general
 
 .. autoclass:: mmgroup.general.Orbit_Lin2
@@ -451,6 +455,7 @@ Computations in general groups
 .. autoclass:: mmgroup.general.Random_Subgroup
    :members: rand
 
+.. include:: gx0_subgroup.inc
 
 
 .. _y555_label:
