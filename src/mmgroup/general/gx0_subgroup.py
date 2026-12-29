@@ -70,7 +70,9 @@ import random
 import numpy as np
 from random import randint, getrandbits, sample
 
-from mmgroup import Xsp2_Co1, XLeech2
+from mmgroup import Xsp2_Co1, XLeech2, mat24
+from mmgroup.generators import gen_leech2_type
+from mmgroup.clifford12 import xsp2co1_isotropic_type4_span
 from mmgroup.general.orbit_lin2 import Orbit_Lin2
 from mmgroup.general.straight_line_program import StraightLineProgram
 from mmgroup.general.parallel import resolve_n_processes, Workers
@@ -264,14 +266,27 @@ def _plcm(a, b):
     return _pdivmod(_pmul(a, b), _pgcd(a, b))[0]
 
 
+_BIT_INDEX = np.arange(DIM, dtype = np.uint32)
+
+
 def _poly_matrix(p, rows):
-    r"""Return the matrix ``p(A)`` for a polynomial ``p`` and ``A = rows``"""
-    res = [0] * len(rows)
+    r"""Return the matrix ``p(A)`` for a polynomial ``p`` and ``A = rows``
+
+    The polynomial ``p`` is an integer, with bit ``k`` the coefficient
+    of ``x**k``. The matrices are multiplied with numpy; this is much
+    faster than multiplying python integers row by row.
+    """
+    n = len(rows)
+    a = np.array(rows, dtype = np.uint32)
+    A = ((a[:, None] >> _BIT_INDEX[None, :n]) & 1).astype(np.int32)
+    I = np.eye(n, dtype = np.int32)
+    res = np.zeros((n, n), dtype = np.int32)
     for bit in range(p.bit_length() - 1, -1, -1):
-        res = _matmul(res, rows)
+        res = (res @ A) & 1
         if (p >> bit) & 1:
-            res = [r ^ (1 << i) for i, r in enumerate(res)]
-    return res
+            res ^= I
+    packed = (res.astype(np.uint32) << _BIT_INDEX[None, :n]).sum(axis = 1)
+    return [int(x) for x in packed]
 
 
 def _vec_minpoly(v, rows):
@@ -446,13 +461,32 @@ def _fingerprint(u, powers):
 
 
 def _same_fingerprint(u, powers, psi):
-    r"""Test ``_fingerprint(u, powers) == psi``, stopping early"""
+    r"""Test ``_fingerprint(u, powers) == psi``, stopping early
+
+    Here ``psi`` is a frozenset with one or two tuples of orders. The
+    orders are computed one by one, and the computation stops as soon
+    as the orders computed so far cannot be the start of a tuple of
+    ``psi``. Most candidates are rejected after one or two orders.
+    """
     x = Xsp2_Co1(XLeech2(u))
-    t1 = tuple((x * p).order() for p in powers)
-    if t1 not in psi:
-        return False
-    t2 = tuple(((x * NEG) * p).order() for p in powers)
-    return frozenset((t1, t2)) == psi
+    alive = list(psi)
+    t1 = []
+    for e, p in enumerate(powers):
+        o = (x * p).order()
+        t1.append(o)
+        alive = [t for t in alive if t[e] == o]
+        if not alive:
+            return False
+    t1 = tuple(t1)
+    # Now ``t1`` is in ``psi``. The other tuple of ``psi`` (or ``t1``
+    # again if ``psi`` has one element) must be the tuple for ``-x``.
+    others = [t for t in psi if t != t1]
+    target = others[0] if others else t1
+    xz = x * NEG
+    for e, p in enumerate(powers):
+        if (xz * p).order() != target[e]:
+            return False
+    return True
 
 
 def _map_bitmatrix(g):
@@ -492,6 +526,533 @@ class SearchLimitExceeded(RuntimeError):
     r"""Raised by ``Gx0Subgroup.conjugate`` if ``max_nodes`` is exceeded"""
 
 
+class _BudgetExceeded(Exception):
+    r"""Raised when the computation of orbits by search gets too long"""
+
+
+class _Tree:
+    r"""Schreier tree of the orbit of a vector ``v`` under a group
+
+    The tree is computed by breadth-first search. Method ``elem_to(w)``
+    returns an element ``s`` of the group with ``v * s == w``.
+    """
+    def __init__(self, lazy, v):
+        arr = lazy.orbit(v)
+        self.gens = lazy.gens
+        self.sarr = sarr = np.sort(arr)
+        n = len(sarr)
+        # ``pos`` maps a vector in the orbit to its index in ``sarr``
+        pos = lazy.position_table()
+        pos[sarr] = np.arange(n, dtype = np.int32)
+        seen = np.zeros(n, dtype = np.bool_)
+        self.par = par = np.full(n, -1, dtype = np.int32)
+        self.gid = gid = np.zeros(n, dtype = np.int16)
+        self.root = root = int(pos[v])
+        seen[root] = True
+        fv = np.array([v], dtype = np.uint32)
+        fl = np.array([root], dtype = np.int64)
+        while len(fv):
+            nv, nl = [], []
+            for k in range(len(self.gens)):
+                loc = pos[lazy.image(k, fv)]
+                m = ~seen[loc]
+                if m.any():
+                    u, idx = np.unique(loc[m], return_index = True)
+                    seen[u] = True
+                    par[u] = fl[m][idx]
+                    gid[u] = k
+                    nv.append(sarr[u])
+                    nl.append(u)
+            if not nv:
+                break
+            fv = np.concatenate(nv)
+            fl = np.concatenate(nl)
+        pos[sarr] = 0
+
+    def elem_to(self, w):
+        loc = int(np.searchsorted(self.sarr, w))
+        if loc >= len(self.sarr) or int(self.sarr[loc]) != w:
+            raise ValueError("Vector not in orbit")
+        path = []
+        while loc != self.root:
+            path.append(int(self.gid[loc]))
+            loc = int(self.par[loc])
+        res = ONE
+        for k in reversed(path):
+            res = res * self.gens[k]
+        return res
+
+
+class _LazyOrbits:
+    r"""Orbits of a group on ``V``, computed on demand by search
+
+    The group is given by a list ``gens`` of generators. An object of
+    class ``Orbit_Lin2`` computes the orbits of **all** vectors in
+    ``V``, which takes about a second even for a small group. If we
+    need the orbits of a few vectors only and these orbits are small,
+    it is much faster to compute just these orbits by a breadth-first
+    search. This class provides the methods of ``Orbit_Lin2`` that are
+    used for building a stabilizer chain, as far as they are needed there.
+    The total number of vectors visited is limited by ``budget``;
+    if that limit is exceeded then an exception ``_BudgetExceeded``
+    is raised.
+    """
+    BUDGET = 1 << 24
+
+    def __init__(self, gens, budget = None):
+        self.gens = list(gens)
+        self.tabs = []
+        for g in self.gens:
+            rows = _mat_rows(g)
+            tab = []
+            for k in range(3):
+                t = np.zeros(1, dtype = np.uint32)
+                for r in rows[8*k : 8*k + 8]:
+                    t = np.concatenate((t, t ^ np.uint32(r)))
+                tab.append(t)
+            self.tabs.append(tab)
+        self.lab = np.zeros(1 << DIM, dtype = np.int32)
+        self._pos = None
+        self.arrs = []
+        self.trees = {}
+        self.budget = self.BUDGET if budget is None else budget
+        self.used = 0
+
+    def image(self, k, f):
+        r"""Image of the uint32 array ``f`` under generator number ``k``"""
+        t0, t1, t2 = self.tabs[k]
+        return t0[f & 255] ^ t1[(f >> 8) & 255] ^ t2[f >> 16]
+
+    def _orbit_id(self, v, cap = None):
+        r"""Return the (positive) number of the orbit of ``v``
+
+        If ``cap`` is given and the orbit has more than ``cap`` vectors
+        then the search is aborted and 0 is returned.
+        """
+        lab = self.lab
+        oid = int(lab[v])
+        if oid:
+            return oid
+        oid = len(self.arrs) + 1
+        lab[v] = oid
+        frontier = np.array([v], dtype = np.uint32)
+        parts = [frontier]
+        n_vis = 1
+        while True:
+            nxt = []
+            for k in range(len(self.gens)):
+                img = self.image(k, frontier)
+                new = img[lab[img] == 0]
+                if len(new):
+                    new = np.unique(new)
+                    lab[new] = oid
+                    nxt.append(new)
+            if not nxt:
+                break
+            frontier = nxt[0] if len(nxt) == 1 else np.concatenate(nxt)
+            parts.append(frontier)
+            self.used += len(frontier)
+            n_vis += len(frontier)
+            if self.used > self.budget:
+                raise _BudgetExceeded()
+            if cap is not None and n_vis > cap:
+                lab[np.concatenate(parts)] = 0      # undo the labelling
+                return 0
+        self.arrs.append(np.concatenate(parts))
+        return oid
+
+    def position_table(self):
+        r"""Return a zeroed table of size ``2**24`` for temporary use"""
+        if self._pos is None:
+            self._pos = np.zeros(1 << DIM, dtype = np.int32)
+        return self._pos
+
+    def orbit(self, v):
+        return self.arrs[self._orbit_id(v) - 1]
+
+    def orbit_size(self, v, cap = None):
+        r"""Return the size of the orbit of ``v``, or ``cap + 1`` if larger"""
+        oid = self._orbit_id(v, cap)
+        return cap + 1 if oid == 0 else len(self.arrs[oid - 1])
+
+    def mul_v_g(self, v, g):
+        return _vecmat(v, _mat_rows(g))
+
+    def map_v_G(self, img, v):
+        r"""Return ``s`` in the group with ``img * s == v``"""
+        tree = self.trees.get(v)
+        if tree is None:
+            tree = self.trees[v] = _Tree(self, v)
+        return tree.elem_to(img) ** -1
+
+    def tree(self, v):
+        self.orbit(v)
+        tree = self.trees.get(v)
+        if tree is None:
+            tree = self.trees[v] = _Tree(self, v)
+        return tree
+
+
+def _flatten(rows):
+    r"""Return a bit matrix as one integer"""
+    x = 0
+    for i, r in enumerate(rows):
+        x |= r << (24 * i)
+    return x
+
+
+def _tail_generators(gens, max_rank = 12):
+    r"""Check if a group acts on ``V`` as a group of maps ``1 + N``
+
+    Let ``gens`` be a list of elements of ``G_x0``, with the matrices
+    ``1 + N_j`` on ``V``. If ``N_j * N_k = 0`` for all ``j, k`` then
+    the matrices of the group generated by these elements are the
+    matrices ``1 + N``, where ``N`` is any sum of some of the ``N_j``.
+    This holds e.g. for the subgroup ``2**11`` of the stabilizer
+    ``2**11 : M_24`` in ``Co_1`` of a type-4 vector.
+
+    In this case the function returns a list of pairs ``(g, N)``
+    for some of the ``g`` in ``gens``, such that the ``N`` are a basis
+    of the space of all ``N_j``. Otherwise (or if that space has
+    dimension greater than ``max_rank``) it returns ``None``.
+    """
+    piv, sel = {}, []
+    for g in gens:
+        rows = _mat_rows(g)
+        N = [r ^ (1 << i) for i, r in enumerate(rows)]
+        vec = _flatten(N)
+        while vec:
+            p = vec.bit_length() - 1
+            if p in piv:
+                vec ^= piv[p]
+            else:
+                piv[p] = vec
+                sel.append((g, N))
+                break
+        if len(sel) > max_rank:
+            return None
+    for _, N1 in sel:
+        for _, N2 in sel:
+            if any(_matmul(N1, N2)):
+                return None
+    return sel
+
+
+#####################################################################
+# Permutation part of the stabilizer of a type-4 vector
+#####################################################################
+# The stabilizer of the standard type-4 vector Omega in G_x0 is the
+# group N_x0 = 2**(1+24).2**11.M_24 generated by the elements
+# with tags 'x', 'y', 'd', 'p'. An element of N_x0 maps to a
+# permutation of 24 points in M_24; this is the permutation given by
+# its (unique) tag 'p'. The kernel of that map is E = 2**(1+24).2**11.
+
+_IDENT_PERM = tuple(range(24))
+
+
+def _perm_of(g):
+    r"""Return the permutation of the 24 points of an element of N_x0
+
+    Raise ``ValueError`` if ``g`` is not in ``N_x0``.
+    """
+    p = None
+    for tag, val in g.as_tuples():
+        if tag == 'p':
+            if p is not None:
+                raise ValueError("Element not in N_x0")
+            p = val
+        elif tag not in 'xyd':
+            raise ValueError("Element not in N_x0")
+    if p is None:
+        return _IDENT_PERM
+    return tuple(mat24.m24num_to_perm(p))
+
+
+def _perm_mul(p, q):
+    r"""Product ``p * q`` of permutations (``p`` is applied first)"""
+    return tuple([q[x] for x in p])
+
+
+def _perm_inv(p):
+    r = [0] * 24
+    for i, x in enumerate(p):
+        r[x] = i
+    return tuple(r)
+
+
+def _cycle_lengths(p):
+    r"""Return the list of the lengths of the cycles containing a point"""
+    res = [0] * 24
+    for x in range(24):
+        if not res[x]:
+            cyc, y = [x], p[x]
+            while y != x:
+                cyc.append(y)
+                y = p[y]
+            for y in cyc:
+                res[y] = len(cyc)
+    return res
+
+
+def _tail_solutions(tail, a_rows, b_rows, rnd = False, a_n = None):
+    r"""Solve  ``a * (1 + N) = (1 + N) * b``  for ``N`` in a space
+
+    Here ``tail`` is a list of pairs ``(g, N_g)`` as returned by function
+    ``_tail_generators``, and ``a_rows``, ``b_rows`` are bit matrices.
+    ``a_n`` may be the list of the flattened products ``a * N_g``.
+    The function yields the elements ``g`` (products of the elements
+    ``g`` in ``tail``) with matrix ``1 + N``  that satisfy the equation.
+    """
+    if not tail:
+        if b_rows == a_rows:
+            yield ONE
+        return
+    if a_n is None:
+        a_n = [_flatten(_matmul(a_rows, N)) for _, N in tail]
+    cols = [an ^ _flatten(_matmul(N, b_rows))
+            for an, (_, N) in zip(a_n, tail)]
+    piv, ker = _eliminate(cols)
+    vec, comb = _flatten(a_rows) ^ _flatten(b_rows), 0
+    while vec:
+        p = vec.bit_length() - 1
+        if p not in piv:
+            return                  # no solution
+        bv, bc = piv[p]
+        vec ^= bv
+        comb ^= bc
+    k = len(ker)
+    order = random.sample(range(1 << k), 1 << k) if rnd \
+        else range(1 << k)
+    for t in order:
+        mask = comb
+        for i in range(k):
+            if (t >> i) & 1:
+                mask ^= ker[i]
+        g = ONE
+        for j, (gj, _) in enumerate(tail):
+            if (mask >> j) & 1:
+                g = g * gj
+        rows = _mat_rows(g)
+        assert _matmul(a_rows, rows) == _matmul(rows, b_rows)
+        yield g
+
+
+class _GroupOnV:
+    r"""A small group of elements of ``G_x0`` acting on ``V``
+
+    The group is given by a list of generators. We compute the list of
+    all the matrices of the group on ``V`` (as a numpy array of shape
+    ``(n, 24)``) together with a word in the generators for each matrix.
+    This is used for the kernel ``E`` of the action of
+    ``N_x0`` on the 24 points modulo ``Q``, which acts on ``V`` as an
+    elementary abelian group of order at most ``2**11``. Raises
+    ``ValueError`` if the group has more than ``MAX_SIZE`` matrices.
+    """
+    MAX_SIZE = 1 << 12
+
+    def __init__(self, gens):
+        ident = np.array([[1 << i for i in range(24)]], dtype = np.uint32)
+        self.mats = ident
+        self.words = [()]
+        self.basis = []
+        self.basis_rows = []
+        known = {ident[0].tobytes()}
+        for g in gens:
+            rows = _mat_rows(g)
+            key = np.array(rows, dtype = np.uint32).tobytes()
+            if key in known:
+                continue
+            self.basis.append(g)
+            self.basis_rows.append(rows)
+            changed = True
+            while changed:
+                changed = False
+                for j, R in enumerate(self.basis_rows):
+                    new = self._times(self.mats, R)
+                    for t in range(len(new)):
+                        k = new[t].tobytes()
+                        if k not in known:
+                            known.add(k)
+                            self.mats = np.vstack([self.mats, new[t:t+1]])
+                            self.words.append(self.words[t] + (j,))
+                            changed = True
+                    if len(self.mats) > self.MAX_SIZE:
+                        raise ValueError("Group too large")
+
+    @staticmethod
+    def _times(mats, rows):
+        r"""Multiply all matrices in ``mats`` from the right by ``rows``"""
+        res = np.zeros_like(mats)
+        for i in range(24):
+            res[:, i] = _apply_rows(mats[:, i].copy(), rows)
+        return res
+
+    def solutions(self, a_rows, b_rows, rnd = False):
+        r"""Yield the elements ``g`` of the group with ``a * g = g * b``"""
+        M = self.mats
+        ok = np.ones(len(M), dtype = np.bool_)
+        for i in range(24):
+            lhs = np.zeros(len(M), dtype = np.uint32)
+            r = a_rows[i]
+            while r:
+                low = r & -r
+                lhs ^= M[:, low.bit_length() - 1]
+                r ^= low
+            rhs = _apply_rows(M[:, i].copy(), b_rows)
+            ok &= (lhs == rhs)
+            if not ok.any():
+                return
+        idx = np.nonzero(ok)[0].tolist()
+        if rnd:
+            random.shuffle(idx)
+        for t in idx:
+            g = ONE
+            for j in self.words[t]:
+                g = g * self.basis[j]
+            yield g
+
+
+class _PermLevel:
+    __slots__ = ('beta', 'trans')
+
+
+class _PermChain:
+    r"""Stabilizer chain of a subgroup of ``N_x0`` acting on 24 points
+
+    The group is given by a list of elements of ``N_x0`` (class
+    ``Xsp2_Co1``). The chain is computed by the random Schreier-Sims
+    method; the transversals contain group elements as well as the
+    corresponding permutations. After construction, attribute ``ker``
+    contains a list of elements of the kernel of the action on the
+    24 points; they generate that kernel (with high probability).
+    """
+    N_GEN = 30
+    N_CHECK = 25
+
+    def __init__(self, gens):
+        if not gens:
+            raise ValueError("Empty list of generators")
+        n_gen = self.N_GEN
+        for _ in range(4):
+            if self._build(gens, n_gen):
+                return
+            n_gen *= 2
+        raise ValueError("Cannot compute permutation chain")
+
+    def _build(self, gens, n_gen):
+        self.levels, self.ker = [], []
+        cur = [g for g in gens if _perm_of(g) != _IDENT_PERM]
+        self.ker = [g for g in gens if _perm_of(g) == _IDENT_PERM]
+        while cur:
+            perms = [_perm_of(g) for g in cur]
+            # base point: a moved point with a large orbit
+            best, best_orb = None, []
+            for x in range(24):
+                if all(p[x] == x for p in perms):
+                    continue
+                orb, seen = [x], {x}
+                for y in orb:
+                    for p in perms:
+                        if p[y] not in seen:
+                            seen.add(p[y])
+                            orb.append(p[y])
+                if len(orb) > len(best_orb):
+                    best, best_orb = x, orb
+            lev = _PermLevel()
+            lev.beta = best
+            lev.trans = {best: (_IDENT_PERM, ONE)}
+            for x in best_orb:
+                px, ex = lev.trans[x]
+                for p, g in zip(perms, cur):
+                    y = p[x]
+                    if y not in lev.trans:
+                        lev.trans[y] = (_perm_mul(px, p), ex * g)
+            self.levels.append(lev)
+            pr = _ProductReplacement(cur)
+            new = []
+            for _ in range(n_gen):
+                r = pr.rand()
+                pt, et = lev.trans[_perm_of(r)[best]]
+                x = r * et**-1
+                if _perm_of(x) == _IDENT_PERM:
+                    self.ker.append(x)
+                else:
+                    new.append(x)
+            cur = new
+        # check the chain with random elements of the group
+        pr = _ProductReplacement(list(gens))
+        for _ in range(self.N_CHECK):
+            r = pr.rand()
+            if not self.sifts(_perm_of(r)):
+                return False
+        return True
+
+    def sifts(self, p):
+        for lev in self.levels:
+            t = lev.trans.get(p[lev.beta])
+            if t is None:
+                return False
+            p = _perm_mul(p, _perm_inv(t[0]))
+        return p == _IDENT_PERM
+
+    def solutions(self, pa, pb, len_a, len_b, rnd = False, count = None):
+        r"""Yield all pairs ``(perm, element)`` with ``pa * z == z * pb``
+
+        Here ``z`` is in the group; ``len_a`` and ``len_b`` are
+        the lists of the cycle lengths of ``pa`` and ``pb``. The function
+        ``count`` is called for every node of the search tree.
+        """
+        levels = self.levels
+        n = len(levels)
+
+        def rec(i, g, chosen, m, used):
+            if count is not None:
+                count()
+            if i == n:
+                if _perm_mul(pa, g) == _perm_mul(g, pb):
+                    z = ONE
+                    for et in reversed(chosen):
+                        z = z * et
+                    yield g, z
+                return
+            lev = levels[i]
+            beta = lev.beta
+            keys = list(lev.trans)
+            if rnd:
+                random.shuffle(keys)
+            for x in keys:
+                c = g[x]
+                if len_b[c] != len_a[beta]:
+                    continue
+                if beta in m:
+                    if m[beta] != c:
+                        continue
+                    m1, used1 = m, used
+                else:
+                    if c in used:
+                        continue
+                    m1, used1 = dict(m), set(used)
+                    ok, u, v = True, beta, c
+                    for _ in range(len_a[beta]):
+                        if u in m1:
+                            if m1[u] != v:
+                                ok = False
+                                break
+                        elif v in used1:
+                            ok = False
+                            break
+                        else:
+                            m1[u] = v
+                            used1.add(v)
+                        u, v = pa[u], pb[v]
+                    if not ok:
+                        continue
+                pt, et = lev.trans[x]
+                yield from rec(i + 1, _perm_mul(pt, g), chosen + [et], m1, used1)
+
+        yield from rec(0, _IDENT_PERM, [], {}, set())
+
+
 class _Level:
     r"""One level of a stabilizer chain
 
@@ -521,7 +1082,7 @@ class _Level:
                 ``w`` of ``v`` must satisfy that ``w`` plus the image of
                 ``v_l * a**j`` is in that orbit.
     """
-    __slots__ = ('orb', 'v', 'orbit', 'poly', 'mcomb', 'rels', 'dim',
+    __slots__ = ('orb', 'tree', 'v', 'orbit', 'poly', 'mcomb', 'rels', 'dim',
                  'pa', 'la', 'period', 'to_rep', 'sig', 'probes', 'psi0',
                  'psi_probes')
 
@@ -539,9 +1100,11 @@ class _ConjugacySearch:
     ``M_i`` spanned by the vectors ``v_l * a**j``. This map determines
     the image of ``v_i`` up to an affine subspace, see class ``_Level``.
     """
-    def __init__(self, H, a):
+    def __init__(self, H, a, structured = True):
         self.H = H
         self.a = a
+        self.structured = structured is True
+        self.perm_requested = (structured == 'perm')
         self.a_rows = _mat_rows(a)
         self.orb0 = None            # Orbit_Lin2 object for H, may be None
         self.levels = []
@@ -550,6 +1113,10 @@ class _ConjugacySearch:
         self.a_powers = _powers(a, min(self.N_ORDER_EXP, a.order()))
         self.nodes = 0
         self.max_nodes = None
+        self._b0_powers, self._fp_cache = None, {}
+        self.tail_level, self.tail = None, []
+        self._pd, self.perm_mode = None, False
+        self._perm_cand_key, self._perm_cand, self._perm_fp = None, [], {}
         self._build(H)
 
     # ------------------------------------------------------------
@@ -567,6 +1134,12 @@ class _ConjugacySearch:
         the subspace is large (dimension > 17) then we restrict
         the orbit size to ``2**17`` if possible.
         """
+        if self.structured:
+            v = self._choose_structured_vector(orb, subspaces)
+            if v is not None:
+                return v
+        if isinstance(orb, _LazyOrbits):
+            return self._choose_base_vector_lazy(orb, subspaces)
         for ker in subspaces:
             if len(ker) <= 16:
                 arr = _span_array(ker)[1:]
@@ -577,6 +1150,148 @@ class _ConjugacySearch:
             best, best_size = None, 1
             small, small_size = None, None
             for v in arr.tolist():
+                size = orb.orbit_size(v)
+                if size <= 1:
+                    continue
+                if cap is None or size <= cap:
+                    if size > best_size:
+                        best, best_size = v, size
+                if small is None or size < small_size:
+                    small, small_size = v, size
+            if best is None:
+                best = small
+            if best is not None:
+                return best
+        return None
+
+    N_STRUCT_SAMPLE = 100000    # random vectors tried for a type-2 vector
+    N_STRUCT_PICK = 40          # candidates whose orbits are computed
+
+    def _has_type4_pair(self):
+        t2 = [lv.v for lv in self.levels if gen_leech2_type(lv.v) == 2]
+        return any(gen_leech2_type(p ^ q) == 4
+                   for i, p in enumerate(t2) for q in t2[i+1:])
+
+    def _choose_structured_vector(self, orb, subspaces):
+        r"""Choose a base vector following the structure of :math:`G_{x0}`
+
+        The first base vector is a type-2 vector :math:`v_1`. Its
+        stabilizer in :math:`G_{x0}` is related to :math:`Co_2`, which
+        operates on the 22-dimensional space :math:`v_1^\perp / v_1`.
+        The next base vector is a type-2 vector :math:`v_2`, such that
+        :math:`v_1 + v_2` has type 4. Then the type-4 vector
+        :math:`w = v_1 + v_2` is fixed, so that the remaining group is
+        a subgroup of :math:`2^{k}.M_{24}`. That group stabilizes the
+        12-dimensional isotropic space :math:`Y` corresponding to
+        :math:`w`, and it acts on :math:`Y` as a subgroup of
+        :math:`M_{24}`. Then the next base vectors are taken from
+        :math:`Y`, where all orbits are small. As usual, we take
+        vectors in the invariant subspaces of ``a`` and orbits that
+        are not too large.
+
+        The function returns ``None`` if no such vector is found; then
+        the generic method is used.
+        """
+        ty = lambda x: gen_leech2_type(int(x))
+        lazy = isinstance(orb, _LazyOrbits)
+        cap = (1 << 17)
+
+        def pick(cands):
+            best, best_size = None, 1
+            for v in cands:
+                size = orb.orbit_size(v, cap) if lazy \
+                    else orb.orbit_size(v)
+                if size > best_size:
+                    best, best_size = v, size
+            return best
+
+        fixed = [lv.v for lv in self.levels]
+        t2 = [x for x in fixed if ty(x) == 2]
+        pair = None
+        for i, p in enumerate(t2):
+            for q in t2[i+1:]:
+                if ty(p ^ q) == 4:
+                    pair = (p, q)
+                    break
+            if pair:
+                break
+        if pair:
+            data = np.zeros(24, dtype = np.uint32)
+            d = xsp2co1_isotropic_type4_span(pair[0] ^ pair[1], data, 0)
+            if d < 0 or (d & 0xff) != 12:
+                return None
+            Y = _span_array([int(x) for x in data[:12]])[1:]
+            for ker in subspaces:
+                arr = Y[_in_span_array(Y, _echelon(ker))]
+                if len(arr) == 0:
+                    continue
+                arr = arr.astype(np.uint32)
+                if lazy:
+                    moved = np.zeros(len(arr), dtype = np.bool_)
+                    for k in range(len(orb.gens)):
+                        moved |= orb.image(k, arr) != arr
+                    arr = arr[moved]
+                if len(arr) == 0:
+                    continue
+                if len(arr) > self.N_STRUCT_PICK:
+                    arr = arr[np.random.permutation(len(arr))
+                              [:self.N_STRUCT_PICK]]
+                v = pick(arr.tolist())
+                if v is not None:
+                    return v
+            return None
+        for ker in subspaces:
+            if len(ker) <= 16:
+                arr = _span_array(ker)[1:]
+            else:
+                arr = np.unique(_random_in_span(ker, self.N_STRUCT_SAMPLE))
+                arr = arr[arr != 0]
+            c = [x for x in arr.tolist() if ty(x) == 2]
+            if t2:
+                c = [x for x in c if ty(x ^ t2[0]) == 4]
+            if c:
+                random.shuffle(c)
+                v = pick(c[:self.N_STRUCT_PICK])
+                if v is not None:
+                    return v
+        return None
+
+    N_SAMPLE_TOP = 24       # candidates with large orbits under H
+    N_SAMPLE_RND = 24       # additional random candidates
+
+    def _choose_base_vector_lazy(self, orb, subspaces):
+        r"""Variant of ``_choose_base_vector`` for lazy orbit objects
+
+        Computing the orbit sizes of all vectors in a subspace by search
+        is too slow. The orbit of a vector under the current group is
+        contained in its orbit under ``H``. So we compute the orbits
+        of the vectors with large orbits under ``H`` and of some random
+        vectors, and take the best one.
+        """
+        for ker in subspaces:
+            if len(ker) <= 16:
+                arr = _span_array(ker)[1:]
+            else:
+                arr = np.unique(_random_in_span(ker, 20000))
+                arr = arr[arr != 0]
+            arr = arr.astype(np.uint32)
+            moved = np.zeros(len(arr), dtype = np.bool_)
+            for k in range(len(orb.gens)):
+                moved |= orb.image(k, arr) != arr
+            arr = arr[moved]
+            if len(arr) == 0:
+                continue
+            size0 = np.array([self.orb0.orbit_size(x) for x in arr.tolist()])
+            order = np.argsort(-size0, kind = 'stable')
+            cands = arr[order[:self.N_SAMPLE_TOP]].tolist()
+            cands += arr[np.random.randint(0, len(arr),
+                self.N_SAMPLE_RND)].tolist()
+            cap = (1 << 17) if len(ker) > 17 else None
+            best, best_size = None, 1
+            small, small_size = None, None
+            for v in cands:
+                if best is not None and orb.used > orb.budget // 4:
+                    break           # enough work; take the best so far
                 size = orb.orbit_size(v)
                 if size <= 1:
                     continue
@@ -614,16 +1329,28 @@ class _ConjugacySearch:
             sig.append((_vecmat(v, P) == 0, _in_span(v, _echelon(P))))
         return tuple(sig)
 
-    def _signature_filter(self, lvl, cand, b_rows):
-        r"""Keep the candidates with the same signature as the base vector"""
-        for f, (in_ker, in_img) in zip(self.sig_polys, lvl.sig):
-            if len(cand) == 0:
-                break
-            P = _poly_matrix(f, b_rows)
-            cand = cand[(_apply_rows(cand, P) == 0) == in_ker]
-            if len(cand):
-                cand = cand[_in_span_array(cand, _echelon(P)) == in_img]
-        return cand
+    def _signature_filter(self, lvl, cand, acc_rows):
+        r"""Keep the candidates with the same signature as the base vector
+
+        The kernel and the image of ``f(b_i)``, for ``b_i = acc * b *
+        acc**-1``, are the images under ``acc**-1`` of the kernel and
+        the image of ``f(b)``. So a vector ``w`` is in the kernel
+        (or image) of ``f(b_i)`` if and only if ``w * acc`` is in the
+        kernel (or image) of ``f(b)``. We use the matrices ``f(b)`` for
+        the element ``b`` at the root of the tree, which are computed only
+        once for the search.
+        """
+        if len(cand) == 0:
+            return cand
+        u = _apply_rows(cand, acc_rows)
+        mask = None
+        for (P, ech), (in_ker, in_img) in zip(self._sig_root, lvl.sig):
+            m = (_apply_rows(u, P) == 0) == in_ker
+            m &= _in_span_array(u, ech) == in_img
+            mask = m if mask is None else (mask & m)
+            if not mask.any():
+                return cand[:0]
+        return cand if mask is None else cand[mask]
 
     def _choose_forced_vector(self, orb):
         r"""Choose a base vector in the space spanned by earlier ones
@@ -690,7 +1417,10 @@ class _ConjugacySearch:
                 break
         lvl.pa = pa
         lvl.period = len(pa) - 1
-        lvl.to_rep = orb.map_v_G(v)
+        if isinstance(orb, _LazyOrbits):
+            lvl.to_rep, lvl.tree = None, orb.tree(v)
+        else:
+            lvl.to_rep, lvl.tree = orb.map_v_G(v), None
         lvl.sig = self._signature(v, a_rows)
         lvl.psi0 = _fingerprint(v, self.a_powers)
         lvl.psi_probes = []
@@ -707,25 +1437,36 @@ class _ConjugacySearch:
                 u = v ^ lv.pa[j]
                 if u == 0 or len(lvl.probes) >= self.MAX_PROBES:
                     continue
-                size = orb.orbit_size(u)
+                if isinstance(orb, _LazyOrbits):
+                    size = orb.orbit_size(u, self.MAX_LAZY_PROBE_ORBIT)
+                else:
+                    size = orb.orbit_size(u)
                 if size <= self.MAX_PROBE_ORBIT:
                     arr = np.sort(orb.orbit(u)) if size > 1 else \
                         np.array([u], dtype = np.uint32)
                     lvl.probes.append((l, j, arr))
         return lvl
 
+    USE_TAIL = True
     N_PROBE_SHIFT = 3
     N_ORDER_EXP = 6          # powers used in order fingerprints
     N_PSI_SHIFT = 2
     MAX_PSI_PROBES = 2
     MAX_PROBES = 24
     MAX_PROBE_ORBIT = 1 << 21
+    MAX_LAZY_PROBE_ORBIT = 1 << 17   # limit for orbits computed by search
 
     def _build(self, H):
         gens = [g for g in H.generators if g != ONE]
         subspaces = None
         level = 0
         while True:
+            if self.tail_level is None and self.USE_TAIL:
+                tail = _tail_generators(gens)
+                if tail is not None:
+                    self.tail_level, self.tail = len(self.levels), tail
+                    self.tail_AN = [_flatten(_matmul(self.a_rows, N))
+                                    for _, N in tail]
             if all(_mat_rows(g) == IDENT for g in gens):
                 break               # the remaining group is inside Q_x0
             if subspaces is None:
@@ -739,28 +1480,39 @@ class _ConjugacySearch:
                 og = None
             else:
                 og = _orbit_generators(gens, H.n_orbit_gen)
+            use_lazy = level > 0
             while True:
                 if og is not None:
-                    orb = _new_orbit(og)
-                v = self._choose_forced_vector(orb)
-                if v is None:
-                    v = self._choose_base_vector(orb, subspaces)
-                assert v is not None
-                lvl = self._make_level(orb, v)
-                # Compute random Schreier generators of the stabilizer of v
-                pr = _ProductReplacement(gens)
-                new_gens, bad = [], None
-                for _ in range(H.n_stab_gen):
-                    g = pr.rand()
-                    img = orb.mul_v_g(v, g)
-                    try:
-                        s = orb.map_v_G(img, v)
-                    except ValueError:
-                        bad = g
-                        break
-                    x = g * s
-                    if x != ONE:
-                        new_gens.append(x)
+                    orb = _LazyOrbits(og) if use_lazy else _new_orbit(og)
+                try:
+                    v = None
+                    if self.structured and self._has_type4_pair():
+                        # Fix the part of the group acting on Y first
+                        v = self._choose_structured_vector(orb, subspaces)
+                    if v is None:
+                        v = self._choose_forced_vector(orb)
+                    if v is None:
+                        v = self._choose_base_vector(orb, subspaces)
+                    assert v is not None
+                    lvl = self._make_level(orb, v)
+                    # Compute random Schreier generators of the stabilizer
+                    pr = _ProductReplacement(gens)
+                    new_gens, bad = [], None
+                    for _ in range(H.n_stab_gen):
+                        g = pr.rand()
+                        img = orb.mul_v_g(v, g)
+                        try:
+                            s = orb.map_v_G(img, v)
+                        except ValueError:
+                            bad = g
+                            break
+                        x = g * s
+                        if x != ONE:
+                            new_gens.append(x)
+                except _BudgetExceeded:
+                    # Search is too slow: compute all orbits with union-find
+                    use_lazy = False
+                    continue
                 if bad is None:
                     break
                 # The generators in ``og`` generate a proper subgroup of
@@ -769,13 +1521,18 @@ class _ConjugacySearch:
                     raise ValueError("Cannot compute orbits of subgroup")
                 og.append(bad)
             # Keep the full table for H only; compress the others
-            lvl.orb = orb if level == 0 else orb.compress([v])
+            if isinstance(orb, _LazyOrbits):
+                lvl.orb = None
+            else:
+                lvl.orb = orb if level == 0 else orb.compress([v])
             del orb
             self.levels.append(lvl)
             gens = new_gens
             level += 1
             if not gens:
                 break
+        if self.tail_level is None:
+            self.tail_level = len(self.levels)
         # Labels of the orbits of v * a**j under H
         for lvl in self.levels:
             lvl.la = [self.orb0.orbit_rep(x) for x in lvl.pa]
@@ -842,13 +1599,31 @@ class _ConjugacySearch:
                 for k in range(len(gl)) if (m >> k) & 1] for m in rel]
         return self._final_rels_cache
 
-    def _psi_ok(self, lvl, w, b_powers, pb):
+    def _fp_ok(self, u, psi, acc_rows):
+        r"""Test whether the fingerprint of ``u`` w.r.t. the node is ``psi``
+
+        At a node of the search tree we have an element
+        ``b_i = acc * b * acc**-1``, where ``b`` is the element at the
+        root of the tree. The order fingerprint of ``u`` w.r.t. ``b_i``
+        is equal to the fingerprint of ``u * acc`` w.r.t. ``b``. So
+        we may use the powers of ``b`` and cache the results; the same
+        vector ``u * acc`` is tested again and again at different nodes.
+        """
+        u = _vecmat(u, acc_rows)
+        key = (u, psi)
+        res = self._fp_cache.get(key)
+        if res is None:
+            res = self._fp_cache[key] = \
+                _same_fingerprint(u, self._b0_powers, psi)
+        return res
+
+    def _psi_ok(self, lvl, w, pb, acc_rows):
         r"""Order fingerprints of the base vector and its image must agree"""
-        if not _same_fingerprint(w, b_powers, lvl.psi0):
+        if not self._fp_ok(w, lvl.psi0, acc_rows):
             return False
         for l, j, psi in lvl.psi_probes:
             u = w ^ pb[l][j]
-            if u == 0 or not _same_fingerprint(u, b_powers, psi):
+            if u == 0 or not self._fp_ok(u, psi, acc_rows):
                 return False
         return True
 
@@ -896,7 +1671,7 @@ class _ConjugacySearch:
     FILTER_MIN = 256        # filter arrays with more candidates than this
     FILTER_STOP = 32        # stop filtering below this number
 
-    def _candidates(self, lvl, b_rows, pb):
+    def _candidates(self, lvl, b_rows, pb, acc_rows):
         r"""Return candidates for the image of the base vector
 
         The candidates are the vectors ``w`` in the orbit of the base
@@ -922,7 +1697,7 @@ class _ConjugacySearch:
             cand = S[orbit[pos] == S]
         else:
             cand = orbit[_apply_rows(orbit, G) == np.uint32(target)]
-        cand = self._signature_filter(lvl, cand, b_rows)
+        cand = self._signature_filter(lvl, cand, acc_rows)
         for l, j, arr in lvl.probes:
             if len(cand) == 0:
                 break
@@ -932,7 +1707,7 @@ class _ConjugacySearch:
             cand = cand[arr[pos] == x]
         return self._vector_filter(lvl, cand, b_rows).tolist()
 
-    def _iter(self, i, b, rnd = False):
+    def _iter(self, i, b, rnd = False, acc = None, only = None):
         r"""Generate the Co_1-level conjugators from ``a`` to ``b_i``
 
         The generator yields elements ``t`` of ``H_i`` such that ``t``
@@ -940,8 +1715,17 @@ class _ConjugacySearch:
         on ``V``. This is a depth-first search of the tree described
         in the documentation of the class. If ``rnd`` is ``True`` then the
         candidates for the images of the base vectors are tried in random
-        order.
+        order. Argument ``acc`` is the product of the elements ``s`` used
+        so far, i.e. ``b_i = acc * b * acc**-1`` for the element ``b``
+        at the root of the tree; it is ``None`` at the root. If ``only``
+        is a list of vectors then these are used as the candidates
+        at the root instead of computing them.
         """
+        if acc is None:
+            acc = ONE
+        if i == 0 and self.perm_mode and only is None:
+            yield from self._perm_leaves(b, rnd)
+            return
         self.nodes += 1
         if self.max_nodes is not None and self.nodes > self.max_nodes:
             raise SearchLimitExceeded(
@@ -950,55 +1734,287 @@ class _ConjugacySearch:
         pb = self._node_data(i, b_rows)
         if pb is None:
             return
-        if i == len(self.levels):
-            if b_rows == self.a_rows:
+        if i == self.tail_level:
+            if self.tail or i < len(self.levels):
+                yield from self._tail_leaves(b_rows, rnd)
+            elif b_rows == self.a_rows:
                 yield ONE
             return
         lvl = self.levels[i]
-        cands = self._candidates(lvl, b_rows, pb)
+        acc_rows = _mat_rows(acc)
+        if only is not None and i == 0:
+            cands = list(only)
+        else:
+            cands = self._candidates(lvl, b_rows, pb, acc_rows)
         if rnd:
             random.shuffle(cands)
-        b_powers = None
         for w in cands:
             if not self._pattern_ok(lvl, w, b_rows):
                 continue
-            if b_powers is None:
-                b_powers = _powers(b, len(self.a_powers))
-            if not self._psi_ok(lvl, w, b_powers, pb):
+            if not self._psi_ok(lvl, w, pb, acc_rows):
                 continue
             # Element of H_i mapping v to w. We do not pass ``w`` to
             # ``map_v_G`` since this uses ``orbit_rep``, which fails
             # for some small orbits in compressed objects in
             # versions of Orbit_Lin2 with a known bug in the C code.
-            s = lvl.to_rep * lvl.orb.map_v_G(w)**-1
-            for t in self._iter(i + 1, s * b * s**-1, rnd):
+            if lvl.tree is not None:
+                s = lvl.tree.elem_to(w)
+            else:
+                s = lvl.to_rep * lvl.orb.map_v_G(w)**-1
+            for t in self._iter(i + 1, s * b * s**-1, rnd, s * acc):
                 yield t * s
 
     N_QUICK = 3         # leaves tried by the direct lift
     N_CENT = 14         # number of elements generating the centralizer
     N_SIGN = 80         # random elements used for fixing a sign
 
-    def search(self, b, max_nodes = None):
+    def search(self, b, max_nodes = None, rnd = False):
         r"""Find ``h`` in ``H`` with ``h**-1 * self.a * h == b``"""
         a = self.a
         self.nodes, self.max_nodes = 0, max_nodes
-        it = self._iter(0, b)
-        h, g1, exhausted = None, None, False
-        for n in range(self.N_QUICK):
-            g = next(it, None)
-            if g is None:
-                exhausted = True
-                break
-            if g1 is None:
-                g1 = g
-            h = self._lift_leaf(g, b)
-            if h is not None:
-                break
+        self._b0_powers = _powers(b, len(self.a_powers))
+        self._fp_cache = {}
+        self._perm_cand_key = None       # new element b
+        b0_rows = _mat_rows(b)
+        self._sig_root = []
+        for f in self.sig_polys:
+            P = _poly_matrix(f, b0_rows)
+            self._sig_root.append((P, _echelon(P)))
+        self.perm_mode = bool(self.perm_requested and self.PERM_MODE
+                              and self._perm_prepare())
+        leaves, exhausted, h = self._first_leaves(b, self.N_QUICK,
+                                                  max_nodes, rnd)
+        g1 = leaves[0] if leaves else None
         if h is None and g1 is not None and not exhausted:
             h = self._search_cosets(g1, b)
         if h is not None:
             assert h**-1 * a * h == b
         return h
+
+    def _tail_leaves(self, b_rows, rnd = False):
+        r"""Yield the conjugators in the last part of the search
+
+        At this stage the current group acts on ``V`` as the group of
+        the matrices ``1 + N``, see function ``_tail_generators``.
+        We have to find all such ``1 + N`` with
+        ``a * (1 + N) = (1 + N) * b``, where ``b`` is the matrix given by
+        ``b_rows``. This is a system of linear equations for the
+        coefficients of ``N`` in terms of the basis of ``N_j``.
+        """
+        yield from _tail_solutions(self.tail, self.a_rows, b_rows, rnd,
+                                   self.tail_AN if self.tail else None)
+
+    PERM_MODE = True
+
+    def _perm_ready(self):
+        r"""Return ``True`` if the search via permutations is possible"""
+        return self.PERM_MODE and self._perm_prepare()
+
+    def _perm_prepare(self):
+        r"""Prepare the search via the permutation part of ``N_x0``
+
+        We look for a type-4 vector ``w`` fixed by ``a`` (more precisely,
+        by its matrix on ``V``). Let ``g0`` in ``G_x0`` map the standard
+        type-4 vector ``Omega`` to ``w``. Then ``g0**-1 * a * g0`` and
+        the stabilizer of ``w`` in ``H`` are mapped into the group
+        ``N_x0`` of the elements fixing ``Omega``. Return ``False`` if
+        this is not possible.
+        """
+        if self._pd is not None:
+            return self._pd is not False
+        self._pd = False
+        H, orb = self.H, self.orb0
+        if orb is None:
+            return False
+        fix = _left_kernel([r ^ (1 << i) for i, r in enumerate(self.a_rows)])
+        if len(fix) == 0:
+            return False
+        if len(fix) <= 16:
+            arr = _span_array(fix)[1:]
+        else:
+            arr = np.unique(_random_in_span(fix, 20000))
+            arr = arr[arr != 0]
+        w4 = [x for x in arr.tolist() if gen_leech2_type(x) == 4]
+        if not w4:
+            return False
+        w = random.choice(w4)
+        gens = [g for g in H.generators if g != ONE]
+        pr = _ProductReplacement(gens)
+        try:
+            to_rep = orb.map_v_G(w)
+            hw = []
+            for _ in range(H.n_stab_gen):
+                g = pr.rand()
+                img = orb.mul_v_g(w, g)
+                x = g * orb.map_v_G(img, w)
+                if x != ONE:
+                    hw.append(x)
+            g0 = Xsp2_Co1('c', XLeech2(w))
+            if (XLeech2('Omega') * g0).ord & 0xffffff != w:
+                return False
+            g0i = g0**-1
+            k0 = [g0 * x * g0i for x in hw]
+            chain = _PermChain(k0)
+            tail = _GroupOnV(chain.ker)
+        except ValueError:
+            return False
+        self._pd = {'w': w, 'to_rep': to_rep, 'g0': g0, 'g0i': g0i,
+                    'chain': chain, 'tail': tail, 'psi': _fingerprint(
+                        w, self.a_powers)}
+        return True
+
+    def _perm_candidates(self, b):
+        r"""Return the type-4 vectors fixed by ``b`` (cached)"""
+        key = tuple(_mat_rows(b))
+        if self._perm_cand_key != key:
+            fixb = _left_kernel([r ^ (1 << i) for i, r in enumerate(key)])
+            if len(fixb) == 0:
+                cands = []
+            else:
+                if len(fixb) <= 16:
+                    arr = _span_array(fixb)[1:]
+                else:
+                    arr = np.unique(_random_in_span(fixb, 20000))
+                    arr = arr[arr != 0]
+                cands = [x for x in arr.tolist() if gen_leech2_type(x) == 4]
+            self._perm_cand_key, self._perm_cand = key, cands
+            self._perm_fp = {}
+        return self._perm_cand
+
+    def _perm_leaves(self, b, rnd = False):
+        r"""Yield the Co_1-level conjugators from ``a`` to ``b``
+
+        Same as the leaves of the tree searched by method ``_iter``, but
+        found with the help of the permutation action on 24 points,
+        see ``_perm_prepare``. For every type-4 vector ``w1`` fixed
+        by ``b`` we find ``s`` in ``H`` with ``w * s = w1``. Then
+        we look for ``z`` in the stabilizer of ``w`` in ``H`` that
+        conjugates ``a`` into ``s * b * s**-1`` on ``V``.
+        """
+        pd = self._pd
+        w, chain, tail = pd['w'], pd['chain'], pd['tail']
+        g0, g0i, to_rep = pd['g0'], pd['g0i'], pd['to_rep']
+        orb = self.orb0
+        a0 = g0 * self.a * g0i
+        pa = _perm_of(a0)
+        len_a = _cycle_lengths(pa)
+        cands = self._perm_candidates(b)
+        if rnd:
+            cands = list(cands)
+            random.shuffle(cands)
+        fpc = self._perm_fp
+
+        def count():
+            self.nodes += 1
+            if self.max_nodes is not None and self.nodes > self.max_nodes:
+                raise SearchLimitExceeded(
+                    "Search limit of %d nodes exceeded" % self.max_nodes)
+
+        for w1 in cands:
+            count()
+            ok = fpc.get(w1)
+            if ok is None:
+                ok = fpc[w1] = _same_fingerprint(
+                    w1, self._b0_powers, pd['psi'])
+            if not ok:
+                continue
+            try:
+                s = to_rep * orb.map_v_G(w1)**-1
+            except ValueError:
+                continue                # not in the orbit of w
+            b0 = g0 * (s * b * s**-1) * g0i
+            pb = _perm_of(b0)
+            len_b = _cycle_lengths(pb)
+            if sorted(len_a) != sorted(len_b):
+                continue
+            b0_rows = _mat_rows(b0)
+            for zp, k in chain.solutions(pa, pb, len_a, len_b, rnd, count):
+                a1 = k**-1 * a0 * k
+                for e in tail.solutions(_mat_rows(a1), b0_rows, rnd):
+                    z = g0i * (k * e) * g0
+                    yield z * s
+
+    N_ROOT_BUDGET = 300     # initial node limit for a root candidate
+
+    def _root_candidates(self, b):
+        r"""Return the candidates for the image of the first base vector"""
+        b_rows = _mat_rows(b)
+        pb = self._node_data(0, b_rows)
+        if pb is None:
+            return []
+        lvl = self.levels[0]
+        acc_rows = _mat_rows(ONE)
+        return list(self._candidates(lvl, b_rows, pb, acc_rows))
+
+    def _first_leaves(self, b, n_leaves, max_nodes, rnd = False):
+        r"""Return the first leaves of the search tree for ``b``
+
+        The function returns a triple ``(leaves, exhausted, h)``, where
+        ``leaves`` is a list of at most ``n_leaves`` conjugators found
+        at the leaves of the tree, and ``exhausted`` is ``True`` if the
+        whole tree has been searched. Each leaf is tried to be lifted
+        to a conjugator ``h`` by method ``_lift_leaf``; the search stops
+        as soon as that succeeds. Otherwise ``h`` is ``None``.
+
+        A depth-first search may spend a very long time in the subtree
+        of a wrong candidate for the first base vector, while the
+        subtree of the right candidate is small. So we search the
+        subtrees of all candidates for the first base vector in turn,
+        with a node limit that is doubled after each round. The total
+        number of nodes visited is limited by ``max_nodes``.
+        """
+        if self.perm_mode:
+            self.nodes, self.max_nodes = 0, max_nodes
+            leaves = []
+            for g in self._perm_leaves(b, rnd):
+                leaves.append(g)
+                h = self._lift_leaf(g, b)
+                if h is not None or len(leaves) >= n_leaves:
+                    return leaves, False, h
+            return leaves, True, None
+        if self.tail_level == 0:
+            self.nodes, self.max_nodes = 0, max_nodes
+            leaves = []
+            for g in self._iter(0, b):
+                leaves.append(g)
+                h = self._lift_leaf(g, b)
+                if h is not None or len(leaves) >= n_leaves:
+                    return leaves, False, h
+            return leaves, True, None
+        roots = self._root_candidates(b)
+        if rnd:
+            random.shuffle(roots)
+        alive = [(w, 0) for w in roots]       # (candidate, leaves seen)
+        leaves, total, budget = [], 0, self.N_ROOT_BUDGET
+        while alive:
+            next_alive = []
+            for w, seen in alive:
+                lim = budget if max_nodes is None else \
+                    min(budget, max(max_nodes - total, 0))
+                self.nodes, self.max_nodes = 0, lim
+                n_seen, done = 0, True
+                try:
+                    for g in self._iter(0, b, rnd, None, [w]):
+                        n_seen += 1
+                        if n_seen > seen:
+                            leaves.append(g)
+                            h = self._lift_leaf(g, b)
+                            if h is not None or len(leaves) >= n_leaves:
+                                self.nodes += total
+                                self.max_nodes = max_nodes
+                                return leaves, False, h
+                except SearchLimitExceeded:
+                    done = False
+                    next_alive.append((w, max(seen, n_seen)))
+                total += self.nodes
+                if max_nodes is not None and total > max_nodes:
+                    self.nodes, self.max_nodes = total, max_nodes
+                    raise SearchLimitExceeded(
+                        "Search limit of %d nodes exceeded" % max_nodes)
+            alive = next_alive
+            budget *= 2
+        self.nodes, self.max_nodes = total, max_nodes
+        return leaves, True, None
 
     def _lift_leaf(self, g, b):
         r"""Try to lift a Co_1-level conjugator ``g`` using ``K`` only
@@ -1503,7 +2519,7 @@ class Gx0Subgroup:
         instance of this class.
     """
     MAX_GEN = 127
-    MAX_CACHE = 4
+    MAX_CACHE = 8
 
     def __init__(self, generators, n_stab_gen = 48, n_orbit_gen = 8,
                  max_nodes = 200000):
@@ -1562,13 +2578,17 @@ class Gx0Subgroup:
         """
         self._cache.clear()
 
-    def _chain(self, a):
-        key = tuple(_mat_rows(a))
+    def _has_chain(self, a):
+        rows = tuple(_mat_rows(a))
+        return any(key[0] == rows for key in self._cache)
+
+    def _chain(self, a, structured = True):
+        key = (tuple(_mat_rows(a)), structured)
         chain = self._cache.get(key)
         if chain is None:
             if len(self._cache) >= self.MAX_CACHE:
                 self._cache.pop(next(iter(self._cache)))
-            chain = _ConjugacySearch(self, a)
+            chain = _ConjugacySearch(self, a, structured)
             self._cache[key] = chain
         else:
             # Chains built from a different a with the same matrix
@@ -1666,7 +2686,7 @@ class Gx0Subgroup:
         n = resolve_n_processes(n_processes)
         hs = [self.rand() for _ in range(n_gen)]
         zs, in_H = None, None
-        if n > 1 and n_gen > 1 and tuple(_mat_rows(a)) not in self._cache:
+        if n > 1 and n_gen > 1 and not self._has_chain(a):
             m = min(n, n_gen)
             with Workers(m) as w:
                 if w.pool is not None:
@@ -1757,11 +2777,45 @@ class Gx0Subgroup:
         if not self._gens:
             return None
         n = resolve_n_processes(n_processes)
-        if n > 1 and tuple(_mat_rows(a)) not in self._cache:
+        if n > 1 and not self._has_chain(a):
             done, h = self._conjugate_parallel(a, b, n)
             if done:
                 return h
-        return self._chain(a).search(b, self.max_nodes)
+        return self._search(a, b, self.max_nodes)
+
+    _ORDERS = [(True, 'perm', False), ('perm', True, False),
+               (False, 'perm', True)]
+    PORTFOLIO_START = 2000      # first node limit of ``_search``
+    PORTFOLIO_FACTOR = 4        # factor for increasing that limit
+
+    def _search(self, a, b, max_nodes, order = (True, 'perm', False)):
+        r"""Search a conjugator with two strategies in turn
+
+        The search structure for ``a`` may follow the structure of
+        :math:`G_{x0}` (``True``, see ``_choose_structured_vector``), or
+        be chosen generically (``False``), or the search may use the
+        permutation action of the stabilizer of a type-4 vector
+        fixed by ``a`` (``'perm'``, see ``_perm_prepare``). Which of
+        them is much faster depends on ``a``. So we run them in turn
+        with an increasing limit for the number of nodes until one
+        succeeds. The limit
+        ``max_nodes`` applies to each of the two searches.
+        """
+        limit = self.PORTFOLIO_START
+        while True:
+            lim = limit if max_nodes is None else min(limit, max_nodes)
+            for structured in order:
+                chain = self._chain(a, structured)
+                if structured == 'perm' and not chain._perm_ready():
+                    continue
+                try:
+                    return chain.search(b, lim)
+                except SearchLimitExceeded:
+                    pass
+            if max_nodes is not None and lim >= max_nodes:
+                raise SearchLimitExceeded(
+                    "Search limit of %d nodes exceeded" % max_nodes)
+            limit *= self.PORTFOLIO_FACTOR
 
     def _conjugate_parallel(self, a, b, n):
         r"""Parallel version of the search, see ``conjugate``
@@ -1776,7 +2830,9 @@ class Gx0Subgroup:
                 return False, None
             orb_data = self._orbit0_data(w)  # while the workers start up
             tasks = [(self._gens, self._params(), orb_data, a, b,
-                      self.max_nodes, getrandbits(32)) for k in range(n)]
+                      self.max_nodes, getrandbits(32),
+                      self._ORDERS[k % len(self._ORDERS)])
+                     for k in range(n)]
             n_limit = 0
             for status, h in w.pool.imap_unordered(_task_conjugate, tasks):
                 if status == 'found' and h**-1 * a * h == b:
@@ -1826,12 +2882,12 @@ def _seed_random(seed):
 
 def _task_conjugate(args):
     r"""Run a complete conjugacy search in a worker process"""
-    gens, params, orb_data, a, b, max_nodes, seed = args
+    gens, params, orb_data, a, b, max_nodes, seed, order = args
     H = _worker_group(gens, params, orb_data)
     _seed_random(seed)
     H.clear_cache()
     try:
-        h = H._chain(a).search(b, max_nodes)
+        h = H._search(a, b, max_nodes, order)
     except SearchLimitExceeded:
         return 'limit', None
     return ('none' if h is None else 'found'), h

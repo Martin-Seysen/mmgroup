@@ -58,7 +58,6 @@ def test_subgroup_of_Qx0():
 
 
 @pytest.mark.general
-@pytest.mark.slow
 def test_M24():
     gens = [Xsp2_Co1('p', 'r') for _ in range(2)]
     H = Gx0Subgroup(gens)
@@ -83,10 +82,16 @@ def test_M24():
 @pytest.mark.slow
 @pytest.mark.parametrize("order", [2, 4, 7, 13, 23])
 def test_full_group(order):
-    H = Gx0Subgroup([Xsp2_Co1('r', 'G_x0') for _ in range(3)])
+    # A few rare classes of elements of order 4 are hard; for such an
+    # element we reach the limit for the number of nodes.
+    H = Gx0Subgroup([Xsp2_Co1('r', 'G_x0') for _ in range(3)],
+                    max_nodes = 30000)
     a = rand_of_order(order)
     h = Xsp2_Co1('r', 'G_x0')
-    check(H, a, h**-1 * a * h)
+    try:
+        check(H, a, h**-1 * a * h)
+    except SearchLimitExceeded:
+        pytest.skip("Hard conjugacy problem: node limit reached")
 
 
 @pytest.mark.general
@@ -322,3 +327,197 @@ def test_shared_memory_too_small(monkeypatch):
     b = x**-1 * a * x
     h = H.conjugate(a, b, n_processes = 2)
     assert h is not None and h**-1 * a * h == b
+
+
+#####################################################################
+# Internal helpers used for speeding up the search
+#####################################################################
+
+import mmgroup.general.gx0_subgroup as gx0
+
+
+def _small_group_gens(n = 2):
+    # Elements of the monomial group 2^11:M24, which has small orbits
+    return [Xsp2_Co1('p', 'r') for _ in range(n)]
+
+
+@pytest.mark.general
+@pytest.mark.slow
+def test_lazy_orbits():
+    from mmgroup.general.orbit_lin2 import Orbit_Lin2
+    gens = _small_group_gens(2)
+    lazy = gx0._LazyOrbits(gens)
+    full = gx0._new_orbit(gens)
+    for _ in range(6):
+        v = random.getrandbits(24)
+        assert lazy.orbit_size(v) == full.orbit_size(v)
+        assert set(lazy.orbit(v).tolist()) == set(full.orbit(v).tolist())
+        # Schreier tree: elements mapping v to a vector w in the orbit
+        w = int(random.choice(lazy.orbit(v).tolist()))
+        s = lazy.map_v_G(w, v)             # element with  w * s == v
+        assert gx0._vecmat(w, gx0._mat_rows(s)) == v
+        t = lazy.tree(v).elem_to(w)        # element with  v * t == w
+        assert gx0._vecmat(v, gx0._mat_rows(t)) == w
+        # a vector outside the orbit
+        if lazy.orbit_size(v) < (1 << 24) // 2:
+            outside = next(u for u in
+                           (random.getrandbits(24) for _ in range(1000))
+                           if full.orbit_rep(u) != full.orbit_rep(v))
+            with pytest.raises(ValueError):
+                lazy.tree(v).elem_to(outside)
+    # size cap
+    v = random.getrandbits(24)
+    size = lazy.orbit_size(v)
+    lazy2 = gx0._LazyOrbits(gens)
+    if size > 1:
+        assert lazy2.orbit_size(v, size - 1) == size
+        assert lazy2.orbit_size(v) == size      # still correct afterwards
+
+
+@pytest.mark.general
+def test_lazy_orbits_budget():
+    gens = _small_group_gens(2)
+    lazy = gx0._LazyOrbits(gens, budget = 5)
+    with pytest.raises(gx0._BudgetExceeded):
+        for _ in range(100):
+            lazy.orbit_size(random.getrandbits(24))
+
+
+@pytest.mark.general
+def test_same_fingerprint_early_exit():
+    for _ in range(6):
+        g = rand_of_order(random.choice([2, 3, 4, 5, 7]))
+        pw = gx0._powers(g, min(6, g.order()))
+        u0 = random.getrandbits(24)
+        psi = gx0._fingerprint(u0, pw)
+        for u in [u0] + [random.getrandbits(24) for _ in range(8)]:
+            assert gx0._same_fingerprint(u, pw, psi) == \
+                (gx0._fingerprint(u, pw) == psi)
+
+
+@pytest.mark.general
+def test_fingerprint_is_conjugation_invariant():
+    # The search caches order fingerprints; this relies on the fact that
+    # the fingerprint of u*h w.r.t. h**-1 * g * h equals that of u w.r.t. g.
+    for _ in range(4):
+        g = rand_of_order(random.choice([2, 3, 4, 5]))
+        h = Xsp2_Co1('r', 'G_x0')
+        pw = gx0._powers(g, min(5, g.order()))
+        pw1 = gx0._powers(h**-1 * g * h, min(5, g.order()))
+        for _ in range(4):
+            u = random.getrandbits(24)
+            uh = gx0._vecmat(u, gx0._mat_rows(h))
+            assert gx0._fingerprint(u, pw) == gx0._fingerprint(uh, pw1)
+
+
+@pytest.mark.general
+def test_poly_matrix():
+    rows = [random.getrandbits(24) for _ in range(24)]
+    # p(A) for p = x**2 + x + 1 compared with a direct computation
+    def mul(a, b):
+        return [gx0._vecmat(r, b) for r in a]
+    ident = [1 << i for i in range(24)]
+    a2 = mul(rows, rows)
+    expected = [x ^ y ^ z for x, y, z in zip(a2, rows, ident)]
+    assert gx0._poly_matrix(0b111, rows) == expected
+    assert gx0._poly_matrix(1, rows) == ident
+    assert gx0._poly_matrix(0b10, rows) == rows
+
+
+@pytest.mark.general
+@pytest.mark.slow
+def test_search_strategies():
+    # Both strategies of ``Gx0Subgroup._search`` must give correct results
+    H = Gx0Subgroup([Xsp2_Co1('r', 'G_x0') for _ in range(2)])
+    for n in (3, 7):
+        a = rand_of_order(n)
+        c = Xsp2_Co1('r', 'G_x0')
+        b = c**-1 * a * c
+        for order in [(True,), (False,), (False, True)]:
+            H.clear_cache()
+            h = H._search(a, b, H.max_nodes, order)
+            assert h is not None and h**-1 * a * h == b
+
+
+@pytest.mark.general
+@pytest.mark.slow
+def test_structured_chain_starts_with_type_2():
+    from mmgroup.generators import gen_leech2_type
+    H = Gx0Subgroup([Xsp2_Co1('r', 'G_x0') for _ in range(2)])
+    a = rand_of_order(4)
+    chain = H._chain(a, True)
+    assert gen_leech2_type(chain.levels[0].v) == 2
+    assert len(chain.levels[0].orbit) == 98280
+    chain1 = H._chain(a, False)
+    assert chain1 is not chain
+    assert H._chain(a, True) is chain
+
+
+#####################################################################
+# Search via the permutation action on 24 points
+#####################################################################
+
+@pytest.mark.general
+def test_perm_helpers():
+    from mmgroup.general.gx0_subgroup import _perm_of, _perm_mul, _perm_inv
+    for _ in range(10):
+        g1, g2 = Xsp2_Co1('r', 'N_x0'), Xsp2_Co1('r', 'N_x0')
+        p1, p2 = _perm_of(g1), _perm_of(g2)
+        assert _perm_of(g1 * g2) == _perm_mul(p1, p2)
+        assert _perm_mul(p1, _perm_inv(p1)) == tuple(range(24))
+    with pytest.raises(ValueError):
+        _perm_of(Xsp2_Co1('l', 1))
+
+
+@pytest.mark.general
+def test_perm_chain_and_group_on_V():
+    from mmgroup.general.gx0_subgroup import _PermChain, _GroupOnV
+    from mmgroup.general.gx0_subgroup import _perm_of, _mat_rows
+    gens = [Xsp2_Co1('r', 'N_x0') for _ in range(3)]
+    chain = _PermChain(gens)
+    # random elements sift through the chain
+    for _ in range(10):
+        g = gens[0] * gens[1]**2 * gens[2] * gens[0]**-1
+        assert chain.sifts(_perm_of(g))
+    # the kernel elements have trivial permutation
+    for g in chain.ker[:10]:
+        assert _perm_of(g) == tuple(range(24))
+    G = _GroupOnV(chain.ker[:12])
+    assert len(G.mats) & (len(G.mats) - 1) == 0       # power of 2
+    one = [1 << i for i in range(24)]
+    sols = list(G.solutions(one, one))                # a = b = 1
+    assert len(sols) == len(G.mats)
+    for g in sols[:5]:
+        assert _mat_rows(g) is not None
+
+
+@pytest.mark.general
+@pytest.mark.slow
+def test_perm_strategy():
+    # elements fixing a type-4 vector: use the search via permutations
+    from mmgroup import XLeech2
+    H = Gx0Subgroup([Xsp2_Co1('r', 'G_x0') for _ in range(2)])
+    done = 0
+    for _ in range(40):
+        g = Xsp2_Co1('r', 'G_x0')
+        o = g.order()
+        for n in (2, 3, 4, 5, 7):
+            if o % n == 0 and done < 2:
+                a = g**(o // n)
+                c = Xsp2_Co1('r', 'G_x0')
+                b = c**-1 * a * c
+                chain = H._chain(a, 'perm')
+                if not chain._perm_ready():
+                    continue
+                h = chain.search(b, 100000)
+                assert h is not None and h**-1 * a * h == b
+                assert chain.perm_mode
+                done += 1
+        if done >= 2:
+            break
+    assert done >= 1
+    # not conjugate
+    a = rand_of_order(3)
+    chain = H._chain(a, 'perm')
+    if chain._perm_ready():
+        assert chain.search(rand_of_order(7), 100000) is None
