@@ -155,11 +155,15 @@ def test_membership_M24_type_group():
     for _ in range(3):
         check_member(H, H.rand())
     assert not H.contains(Xsp2_Co1('x', 'r'))
-    # the group has a normal 2-subgroup, so its order is |M24| * 2**k
+    # The generators are in the subgroup 2^25 . (2^11 : M24) of G_x0.
+    # Two random elements need not generate all of it: the image in
+    # M24 may be a proper subgroup, e.g. the sextet group 2^6:3.S6.
+    # So we can only check that the order divides the order of that
+    # group, and that it is reproducible.
     o = H.order()
-    assert o % 244823040 == 0
-    k = o // 244823040
-    assert k & (k - 1) == 0
+    assert (2**36 * 244823040) % o == 0
+    assert Gx0Subgroup(gens).order() == o
+    assert all(H.contains(g) for g in gens)
 
 
 @pytest.mark.general
