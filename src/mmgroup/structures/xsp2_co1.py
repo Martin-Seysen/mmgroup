@@ -21,6 +21,7 @@ from mmgroup.clifford12 import error_string, chk_qstate12
 from mmgroup.clifford12 import xsp2co1_unit_elem
 from mmgroup.clifford12 import xsp2co1_mul_elem, xsp2co1_inv_elem
 from mmgroup.clifford12 import xsp2co1_copy_elem
+from mmgroup.clifford12 import xsp2co1_order_elem
 from mmgroup.clifford12 import xsp2co1_reduce_elem
 from mmgroup.clifford12 import xsp2co1_elem_to_leech_op
 from mmgroup.clifford12 import xsp2co1_elem_to_bitmatrix
@@ -184,18 +185,7 @@ class Xsp2_Co1(AbstractMMGroupWord):
         ``max_order``. By default, the function returns the exact 
         order of the element.
         """
-        o = self.qs.order(max_order)
-        if o & 1 == 0:
-            o = o >> 1
-        unit, pw = self.group(), self**o
-        if pw == unit:
-            return o
-        for i in range(2):
-            o, pw = 2*o, pw * pw
-            if pw == unit:
-                return o
-        err = "Order of QStateMatrix object not found" 
-        raise ValueError(err)
+        return chk_qstate12(xsp2co1_order_elem(self._data))
 
 
     def as_xsp(self):

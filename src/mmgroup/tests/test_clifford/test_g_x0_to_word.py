@@ -320,7 +320,8 @@ def xsp2co1_ref_order(wx):
 def xsp2co1_fast_order(wx, via_word = True):
     assert isinstance(wx, Xsp2_Co1)
     if not via_word:
-        return chk_qstate12(xsp2co1_order_elem(wx._data))
+        #return chk_qstate12(xsp2co1_order_elem(wx._data))
+        return wx.order()
     m = MM0(wx)
     return xsp2co1_order_word(m._data, m.length)
 
@@ -347,7 +348,7 @@ def test_elem_order(ntests = 50, verbose = 0):
         ok = o == o_ref
         if verbose or not ok:
             print("Test", i+1)
-            print("g = ", MM(*w))
+            print("g = ", MM0(*w))
             print("order =", o)
             if not ok:
                 print("expected:", o_ref)
