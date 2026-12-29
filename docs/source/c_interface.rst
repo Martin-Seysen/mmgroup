@@ -348,6 +348,12 @@ C functions in ``xsp2co1_rep_mod3.c``
    .. doxygenfile:: xsp2co1_rep_mod3.c
 
 
+C functions in ``affine_rep_2_24.c``
+--------------------------------------
+
+   .. doxygenfile:: affine_rep_2_24.c
+
+
 
 
 Description of the ``mmgroup.mm_op`` extension

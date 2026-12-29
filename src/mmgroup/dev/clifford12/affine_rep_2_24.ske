@@ -1,0 +1,376 @@
+/** @file affine_rep_2_24.c
+
+  File ``affine_rep_2_24.c`` contains functions for computing orbits
+  of an *affine* group acting on the vector space
+  \f$V = \mathbb{F}_2^{24}\f$, e.g. on the Leech lattice modulo 2.
+
+  An affine map acts on a vector ``v`` (a 24-bit integer) by
+  \f$ v \mapsto v M \oplus d\f$. Here \f$M\f$ is an invertible
+  \f$24 \times 24\f$ bit matrix acting by right multiplication,
+  and \f$d\f$ is a vector of \f$V\f$.
+
+  In an array ``pM`` of ``n_gen`` generators the matrix \f$M_j\f$ of
+  generator ``j`` is stored in the entries ``pM[24*j]``, ...,
+  ``pM[24*j + 23]``. Here entry ``pM[24*j + i]`` is the image of the
+  unit vector ``1 << i`` under \f$M_j\f$; so it is row ``i`` of
+  the matrix. Bits of ``pM[k]`` and ``pd[j]`` above bit 23 are ignored.
+  The vector \f$d_j\f$ of generator ``j`` is stored in ``pd[j]``.
+
+  The functions in this file are used for computing an element of a
+  group that maps a vector ``v0`` to a vector ``w``, in cases where the
+  group acts on \f$V\f$ in an affine way.
+
+  Relation to ``gen_ufind_lin2.c``: The functions in file
+  ``gen_ufind_lin2.c`` (used by class ``Orbit_Lin2``) compute the
+  orbits of **all** vectors of the space
+  \f$\mathbb{F}_2^{n}\f$, \f$n \leq 24\f$, under a group given
+  by generators. They store Schreier vectors for these orbits, so
+  that a group element mapping a vector to another vector in the
+  same orbit can be found. The functions in this file deal with
+  the special case \f$n = 24\f$, and they compute the orbit of a
+  **single** start vector ``v0`` only. They use a breadth first
+  search that stops as soon as a given vector ``w`` has been
+  reached, and they need no initialization step for the whole
+  space. This is faster than computing all orbits if just one orbit
+  is needed, e.g. for finding a group element that maps ``v0`` to
+  a given vector ``w``. Function ``affine_rep_2_24_orbit_word`` returns
+  such a group element as a word in the generators; it is up to the
+  caller to multiply the corresponding group elements.*/
+
+/*************************************************************************
+** External references
+*************************************************************************/
+
+/// @cond DO_NOT_DOCUMENT
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define CLIFFORD12_INTERN
+#include "clifford12.h"
+/// @endcond
+
+
+
+// %%GEN h
+
+/// @cond DO_NOT_DOCUMENT
+
+
+// %%GEN ch
+#ifdef __cplusplus
+extern "C" {
+#endif
+// %%GEN c
+
+
+
+/*************************************************************************
+*** Definitions
+*************************************************************************/
+
+/// @cond DO_NOT_DOCUMENT
+
+// Number of vectors in the space V = F_2^24
+#define AFFINE_V_SIZE  (UINT32_C(1) << 24)
+#define AFFINE_V_MASK  (AFFINE_V_SIZE - 1)
+
+// Marker for the start vector in the table of function
+// ``affine_rep_2_24_orbit_bfs``; this limits the number of
+// generators to 254.
+#define AFFINE_START_MARK  255
+#define AFFINE_MAX_GEN     254
+
+// Argument ``w`` of ``affine_rep_2_24_orbit_bfs`` for visiting the
+// whole orbit
+#define AFFINE_NO_TARGET   UINT32_C(0xffffffff)
+
+// Error codes of the functions in this file
+#define AFFINE_ERR_PARAM     (-1)  // Illegal parameter
+#define AFFINE_ERR_SINGULAR  (-2)  // A matrix is not invertible
+#define AFFINE_ERR_NOTVISITED (-3) // Vector has not been visited
+#define AFFINE_ERR_BUFFER    (-4)  // Output buffer too small
+#define AFFINE_ERR_MEMORY    (-5)  // Out of memory
+
+/// @endcond
+
+
+/*************************************************************************
+*** Auxiliary functions
+*************************************************************************/
+
+/// @cond DO_NOT_DOCUMENT
+
+// Return the product of the vector ``v`` and the matrix ``m``
+// with rows ``m[0], ..., m[23]``.
+static inline uint32_t affine_vecmat(uint32_t v, const uint32_t *m)
+{
+    uint32_t r = 0, i;
+    for (i = 0; i < 24; ++i) {
+        // The mask is all ones if bit ``i`` of ``v`` is set, else zero
+        r ^= m[i] & (UINT32_C(0) - ((v >> i) & 1));
+    }
+    return r & AFFINE_V_MASK;
+}
+
+
+// Compute the inverse of the 24 times 24 bit matrix ``m`` and store it
+// in ``minv``. Return 0 in case of success and a negative value if
+// ``m`` is not invertible. Here ``m`` and ``minv`` have 24 entries of
+// type ``uint32_t`` (rows of the matrices), and ``m`` is not modified.
+static int32_t affine_inv(const uint32_t *m, uint32_t *minv)
+{
+    uint32_t a[24], b[24], t;
+    uint32_t i, c, r;
+    for (i = 0; i < 24; ++i) {
+        a[i] = m[i] & AFFINE_V_MASK;
+        b[i] = UINT32_C(1) << i;
+    }
+    for (c = 0; c < 24; ++c) {
+        // Find a pivot row ``r >= c`` with bit ``c`` set in ``a[r]``
+        for (r = c; r < 24; ++r) if ((a[r] >> c) & 1) break;
+        if (r == 24) return AFFINE_ERR_SINGULAR;
+        t = a[r]; a[r] = a[c]; a[c] = t;
+        t = b[r]; b[r] = b[c]; b[c] = t;
+        for (r = 0; r < 24; ++r) {
+            if (r != c && ((a[r] >> c) & 1)) {
+                a[r] ^= a[c];
+                b[r] ^= b[c];
+            }
+        }
+    }
+    for (i = 0; i < 24; ++i) minv[i] = b[i];
+    return 0;
+}
+
+/// @endcond
+
+
+/*************************************************************************
+*** Breadth-first search in an orbit
+*************************************************************************/
+
+/**
+  @brief Breadth-first search in an orbit of an affine group on
+  \f$\mathbb{F}_2^{24}\f$
+
+  Let ``n_gen`` generators of an affine group be given as described in
+  the description of this file, where the generator ``j`` maps a vector
+  ``v`` to  \f$v M_j \oplus d_j\f$. The matrices \f$M_j\f$ are stored in
+  the array ``pM`` of length ``24 * n_gen`` and the vectors \f$d_j\f$ in
+  the array ``pd`` of length ``n_gen``. Each \f$M_j\f$ must be
+  invertible. We must have ``1 <= n_gen <= 254``.
+
+  The function visits the orbit of the vector ``v0`` under the group
+  generated by these generators in breadth-first order.
+  It stops as soon as the vector ``w`` has been reached, or when
+  the whole orbit has been visited. Here ``w`` and ``v0`` must be
+  less than \f$2^{24}\f$, except that  ``w = 0xffffffff`` means
+  that the whole orbit is to be visited.
+
+  The caller must provide a buffer ``tab`` of ``2**24`` bytes, which
+  must be zeroed before the first call. The function writes
+  the following information into ``tab``, for every visited vector ``v``:
+  ``tab[v] = 255`` if ``v == v0``; otherwise ``tab[v] = j + 1``, where
+  ``j`` is the index of the generator that has been applied to some
+  earlier visited vector for reaching ``v`` for the first time.
+  All other entries of ``tab`` are not touched. The table can be used
+  by function ``affine_rep_2_24_orbit_word`` for computing a word in the
+  generators that maps ``v0`` to a visited vector.
+
+  If ``pn_vis`` is not ``NULL`` then the function stores the number of
+  visited vectors (including ``v0``) in ``*pn_vis``.
+
+  The function returns
+
+   *  1  if ``w`` has been reached (this includes the case ``w == v0``),
+
+   *  0  if the whole orbit has been visited, and ``w`` is not in the
+         orbit (this includes the case ``w = 0xffffffff``),
+
+   *  -1  if a parameter is illegal,
+
+   *  -2  if a matrix \f$M_j\f$ is not invertible,
+
+   *  -5  if the function runs out of memory.
+
+  The running time is bounded by the size of the orbit times ``n_gen``.
+  Each step of the search uses three table look-ups. The function
+  needs about 4 bytes of memory per visited vector.
+*/
+// %%EXPORT px
+int32_t affine_rep_2_24_orbit_bfs(uint32_t *pM, uint32_t *pd, uint32_t n_gen, uint32_t v0, uint32_t w, uint8_t *tab, uint32_t *pn_vis)
+{
+    uint32_t *tb = NULL, *queue = NULL, *t;
+    uint32_t cap = UINT32_C(1) << 16, head = 0, n = 0;
+    uint32_t i, j, k, h, v, u, minv[24];
+    int32_t res = 0;
+
+    if (pn_vis) *pn_vis = 0;
+    if (n_gen < 1 || n_gen > AFFINE_MAX_GEN || tab == NULL)
+        return AFFINE_ERR_PARAM;
+    if (v0 >= AFFINE_V_SIZE) return AFFINE_ERR_PARAM;
+    if (w >= AFFINE_V_SIZE && w != AFFINE_NO_TARGET)
+        return AFFINE_ERR_PARAM;
+    // Check that all matrices are invertible
+    for (j = 0; j < n_gen; ++j) {
+        if (affine_inv(pM + 24 * j, minv) < 0) return AFFINE_ERR_SINGULAR;
+    }
+    // Table ``tb[768*j + 256*k + x]`` contains the image of the vector
+    // ``x << (8*k)`` under the matrix of generator ``j``
+    tb = (uint32_t *)malloc(sizeof(uint32_t) * 768 * (size_t)n_gen);
+    queue = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)cap);
+    if (tb == NULL || queue == NULL) {
+        res = AFFINE_ERR_MEMORY;
+        goto done;
+    }
+    for (j = 0; j < n_gen; ++j) {
+        uint32_t *tj = tb + 768 * (size_t)j;
+        for (k = 0; k < 3; ++k) {
+            const uint32_t *rows = pM + 24 * j + 8 * k;
+            tj[256 * k] = 0;
+            // Entries ``(1 << h) + i``, ``i < (1 << h)``, are the entry
+            // ``i`` xor row ``h``; portable, no bit scan needed
+            for (h = 0; h < 8; ++h) {
+                uint32_t r = rows[h] & AFFINE_V_MASK;
+                for (i = 0; i < (UINT32_C(1) << h); ++i)
+                    tj[256 * k + (UINT32_C(1) << h) + i] = 
+                        tj[256 * k + i] ^ r;
+            }
+        }
+    }
+
+    tab[v0] = AFFINE_START_MARK;
+    queue[n++] = v0;
+    if (v0 == w) {
+        res = 1;
+        goto done;
+    }
+    while (head < n) {
+        v = queue[head++];
+        for (j = 0; j < n_gen; ++j) {
+            const uint32_t *tj = tb + 768 * (size_t)j;
+            u = tj[v & 255] ^ tj[256 + ((v >> 8) & 255)]
+                  ^ tj[512 + (v >> 16)] ^ (pd[j] & AFFINE_V_MASK);
+            if (tab[u]) continue;
+            tab[u] = (uint8_t)(j + 1);
+            if (n >= cap) {
+                // Enlarge the queue
+                cap <<= 1;
+                t = (uint32_t *)realloc(queue, sizeof(uint32_t)*(size_t)cap);
+                if (t == NULL) {
+                    res = AFFINE_ERR_MEMORY;
+                    goto done;
+                }
+                queue = t;
+            }
+            queue[n++] = u;
+            if (u == w) {
+                res = 1;
+                goto done;
+            }
+        }
+    }
+done:
+    if (pn_vis && res >= 0) *pn_vis = n;
+    free(tb);
+    free(queue);
+    return res;
+}
+
+
+/*************************************************************************
+*** Computing a word from the table of a breadth-first search
+*************************************************************************/
+
+/**
+  @brief Compute a word that maps the start of an orbit to a vertex
+
+  Let ``pM``, ``pd``, ``n_gen`` and ``v0`` be as in function
+  ``affine_rep_2_24_orbit_bfs``, and let ``tab`` be the table filled
+  by a previous call to that function with the same arguments.
+  Let ``w < 2**24`` be a vector visited by that call, i.e.
+  ``tab[w] != 0``.
+
+  The function stores a sequence \f$j_1, \ldots, j_k\f$ of generator
+  indices in the array ``pw``, such that the vector ``w`` is obtained
+  from ``v0`` by applying generator \f$j_1\f$ first, then
+  generator \f$j_2\f$, ..., and generator \f$j_k\f$ at last.
+  Here generator ``j`` maps ``v`` to \f$v M_j \oplus d_j\f$.
+  The word has length ``k = 0`` if ``w == v0``. In general, ``k`` is
+  the length of the shortest path from ``v0`` to ``w`` in the order of
+  the search of function ``affine_rep_2_24_orbit_bfs``.
+  The array ``pw`` must have length at least ``max_len``.
+
+  The function returns ``k`` in case of success and a negative value
+  in case of failure:
+
+   *  -1  if a parameter is illegal, or the table ``tab`` is not
+          consistent with ``v0``,
+
+   *  -2  if a matrix \f$M_j\f$ is not invertible,
+
+   *  -3  if ``tab[w] == 0``, i.e. ``w`` has not been visited,
+
+   *  -4  if ``max_len`` is too small.
+
+  The function goes back from ``w`` to ``v0``; this requires the
+  inverses of the matrices of the generators used.
+*/
+// %%EXPORT px
+int32_t affine_rep_2_24_orbit_word(uint32_t *pM, uint32_t *pd, uint32_t n_gen, uint32_t v0, uint32_t w, uint8_t *tab, uint8_t *pw, uint32_t max_len)
+{
+    uint32_t inv[AFFINE_MAX_GEN][24];
+    uint8_t have_inv[AFFINE_MAX_GEN];
+    uint32_t j, k = 0, v, a, b;
+    int32_t res;
+    uint8_t tmp;
+
+    if (n_gen < 1 || n_gen > AFFINE_MAX_GEN || tab == NULL)
+        return AFFINE_ERR_PARAM;
+    if (v0 >= AFFINE_V_SIZE || w >= AFFINE_V_SIZE) return AFFINE_ERR_PARAM;
+    if (tab[v0] != AFFINE_START_MARK) return AFFINE_ERR_PARAM;
+    if (tab[w] == 0) return AFFINE_ERR_NOTVISITED;
+    if (max_len > 0 && pw == NULL) return AFFINE_ERR_PARAM;
+    memset(have_inv, 0, sizeof(have_inv));
+    v = w;
+    while (v != v0) {
+        j = tab[v];
+        if (j == 0 || j > n_gen) return AFFINE_ERR_PARAM;
+        --j;
+        if (k >= max_len) return AFFINE_ERR_BUFFER;
+        if (!have_inv[j]) {
+            res = affine_inv(pM + 24 * j, inv[j]);
+            if (res < 0) return res;
+            have_inv[j] = 1;
+        }
+        pw[k++] = (uint8_t)j;
+        // Go back one step: ``v = (v xor d_j) * M_j**(-1)``
+        v = affine_vecmat(v ^ (pd[j] & AFFINE_V_MASK), inv[j]);
+        // A path cannot be longer than the number of vectors
+        if (k > AFFINE_V_SIZE) return AFFINE_ERR_PARAM;
+    }
+    // Reverse the word, so that the generators are in the order of
+    // their application
+    for (a = 0, b = k; a + 1 < b; ++a, --b) {
+        tmp = pw[a]; pw[a] = pw[b-1]; pw[b-1] = tmp;
+    }
+    return (int32_t)k;
+}
+
+
+
+/*************************************************************************
+*** End of of C code
+*************************************************************************/
+
+
+//  %%GEN h
+/// @endcond
+//  %%GEN c
+
+
+
+// %%GEN ch
+#ifdef __cplusplus
+}
+#endif

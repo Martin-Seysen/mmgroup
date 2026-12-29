@@ -521,3 +521,29 @@ def test_perm_strategy():
     chain = H._chain(a, 'perm')
     if chain._perm_ready():
         assert chain.search(rand_of_order(7), 100000) is None
+
+
+#####################################################################
+# A hard case: an element of class 4A of Co_1
+#####################################################################
+
+# Element ``a`` of order 4 in the class 4A of Co_1 (ATLAS notation), 
+# an element ``b`` conjugate to ``a``, and generators of a subgroup 
+# ``H`` of ``G_x0`` containing both. This case is very slow if the
+# search is not done via the permutation action on 24 points.
+A_4A = [('y', 2000), ('x', 223), ('d', 2469), ('p', 169915849), ('l', 1), ('p', 1499520), ('l', 2), ('p', 1400840)]
+B_4A = [('y', 875), ('x', 3970), ('d', 2099), ('p', 129820822), ('l', 2), ('p', 1943040), ('l', 2), ('p', 10714754)]
+GENS_4A = [[('y', 1046), ('x', 5874), ('d', 237), ('p', 225579231), ('l', 1), ('p', 2027520), ('l', 1), ('p', 23236512), ('l', 2)], [('y', 1020), ('x', 849), ('d', 1284), ('p', 30388495), ('l', 2), ('p', 1858560), ('l', 2), ('p', 467712), ('l', 1), ('p', 1161600)]]
+
+
+@pytest.mark.slow
+@pytest.mark.general
+def test_conjugate_class_4A():
+    a, b = Xsp2_Co1(A_4A), Xsp2_Co1(B_4A)
+    assert a.order() == 4 and (a**2).order() == 2
+    H = Gx0Subgroup([Xsp2_Co1(t) for t in GENS_4A])
+    h = H._search(a, b, 200000, ('perm',))
+    assert h is not None and h**-1 * a * h == b
+    H.clear_cache()
+    h = H.conjugate(a, b)
+    assert h is not None and h**-1 * a * h == b

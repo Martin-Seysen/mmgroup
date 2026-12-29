@@ -337,6 +337,7 @@ CLIFFORD12_SOURCES = '''
   leech2matrix.c leech3matrix.c xsp2co1_elem.c
   involutions.c xsp2co1_traces.c
   xsp2co1_map.c xsp2co1_rep_mod3.c
+  affine_rep_2_24.c
 '''
 
 

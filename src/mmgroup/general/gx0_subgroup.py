@@ -73,6 +73,9 @@ from random import randint, getrandbits, sample
 from mmgroup import Xsp2_Co1, XLeech2, mat24
 from mmgroup.generators import gen_leech2_type
 from mmgroup.clifford12 import xsp2co1_isotropic_type4_span
+from mmgroup.clifford12 import bitmatrix64_mul
+from mmgroup.clifford12 import affine_rep_2_24_orbit_bfs
+from mmgroup.clifford12 import affine_rep_2_24_orbit_word
 from mmgroup.general.orbit_lin2 import Orbit_Lin2
 from mmgroup.general.straight_line_program import StraightLineProgram
 from mmgroup.general.parallel import resolve_n_processes, Workers
@@ -108,7 +111,9 @@ def _matmul(a, b):
 
 def _mat_rows(g):
     r"""Return the action of an element ``g`` of ``G_x0`` on ``V``"""
-    return [int(x) for x in g.as_compressed_Co1_bitmatrix()]
+    # ``leech_mod2_op`` calls the C function directly and is much faster
+    # than ``as_compressed_Co1_bitmatrix``; both return the same matrix
+    return (g.leech_mod2_op & 0xffffff).tolist()
 
 
 def _apply_rows(arr, rows):
@@ -118,11 +123,18 @@ def _apply_rows(arr, rows):
     returns the array of the products of the entries of ``arr`` with
     the matrix given by ``rows``.
     """
+    if len(arr) <= _APPLY_ROWS_C_LIMIT:
+        # The C function is much faster for short arrays
+        m = np.array(rows, dtype = np.uint64)
+        return bitmatrix64_mul(arr.astype(np.uint64), m).astype(np.uint32)
     res = np.zeros(len(arr), dtype = np.uint32)
     for k, row in enumerate(rows):
         if row:
             res ^= ((arr >> np.uint32(k)) & np.uint32(1)) * np.uint32(row)
     return res
+
+
+_APPLY_ROWS_C_LIMIT = 3000
 
 
 def _eliminate(rows):
@@ -2038,8 +2050,9 @@ class _ConjugacySearch:
         vector part of ``q``, this is an affine operation
         ``v -> v * M_c + vec([a, c])`` on ``V``, where ``M_c`` is the
         matrix of ``c`` on ``V``. So we obtain the vector part of ``c``
-        from an orbit calculation with class ``Orbit_Lin2``. Then
-        we correct the remaining sign with random elements of the
+        from an orbit search with the C functions
+        ``affine_rep_2_24_orbit_bfs`` and ``affine_rep_2_24_orbit_word``.
+        Then we correct the remaining sign with random elements of the
         stabilizer of the vector in ``C``.
         """
         a = self.a
@@ -2060,28 +2073,54 @@ class _ConjugacySearch:
         if not gens:
             return None
         a_inv = a**-1
-
-        def affine(c):
-            return _mat_rows(c), _q_vector(a_inv * c**-1 * a * c)
-
-        orb = Orbit_Lin2(affine, gens)
-        orb._finalize()
-        if orb.orbit_rep(0) != orb.orbit_rep(w):
+        n_gen = len(gens)
+        assert n_gen <= 254
+        # Affine action  v -> v * M_c + vec([a, c])  of the generators
+        # on V, passed to the C functions as flat arrays
+        pM = np.array([r for c in gens for r in _mat_rows(c)],
+                      dtype=np.uint32)
+        pd = np.array([_q_vector(a_inv * c**-1 * a * c) for c in gens],
+                      dtype=np.uint32)
+        tab = np.zeros(1 << 24, dtype=np.uint8)
+        n_vis = np.zeros(1, dtype=np.uint32)
+        # Stop the breadth-first search as soon as  w  has been reached
+        res = affine_rep_2_24_orbit_bfs(pM, pd, n_gen, 0, w, tab, n_vis)
+        if res < 0:
+            raise ValueError("Affine orbit search failed with code %d" % res)
+        if res == 0:
             return None
-        c0 = orb.map_v_G(0, w)
+        pw = np.zeros(1 << 12, dtype=np.uint8)
+
+        def element(x):
+            """Return  c  in the group with  0 * c == x  (affine action)"""
+            k = affine_rep_2_24_orbit_word(pM, pd, n_gen, 0, x, tab,
+                                           pw, len(pw))
+            if k < 0:
+                raise ValueError("Affine word search failed: %d" % k)
+            c = ONE
+            for j in pw[:k].tolist():
+                c = c * gens[j]
+            return c
+
+        c0 = element(w)
         # Now  c0**-1 * a * c0  is  a1  up to the sign
         found = None
         if c0**-1 * a * c0 == a1:
             found = c0
         else:
+            # For fixing the sign we need the whole orbit of 0
+            tab[:] = 0
+            res = affine_rep_2_24_orbit_bfs(pM, pd, n_gen, 0, 0xffffffff,
+                 tab, n_vis)
+            if res < 0:
+                raise ValueError("Affine orbit search failed: %d" % res)
             pr = _ProductReplacement(gens)
             for _ in range(self.N_SIGN):
                 g = pr.rand()
-                # We compute the affine image ourselves; method ``mul_v_g``
-                # of ``Orbit_Lin2`` fails for affine maps in older versions.
-                rows, d = affine(g)
+                rows, d = _mat_rows(g), _q_vector(a_inv * g**-1 * a * g)
                 img = _vecmat(w, rows) ^ d
-                s = orb.map_v_G(img, w)
+                # ``s`` maps ``img`` to ``w``; it is  W(img)**-1 * W(w)
+                s = element(img)**-1 * c0
                 c = c0 * (g * s)             # affine image of 0 is again w
                 if c**-1 * a * c == a1:
                     found = c

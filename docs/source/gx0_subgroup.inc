@@ -149,7 +149,50 @@ First we look for an element :math:`h` of :math:`H` such that
 purpose we compute a stabilizer chain of :math:`H` whose base
 vectors :math:`v_i` are chosen in small subspaces of :math:`V` that
 are invariant under :math:`\rho(a)`, namely the kernels of polynomials
-in :math:`\rho(a)`. Suppose that :math:`t` conjugates :math:`a` into
+in :math:`\rho(a)`. Three strategies for this search are tried in
+turn, each with a limit for the number of nodes visited that is
+increased after every round; the search stops with an exception
+``SearchLimitExceeded`` when the limit ``max_nodes`` has been reached.
+Which strategy is the fastest depends on the conjugacy class of
+:math:`a`.
+
+ * The *structured* strategy chooses the base vectors according to the
+   structure of :math:`G_{x0}`. The first base vector is a type-2
+   vector :math:`v_1`; its stabilizer is related to :math:`\mbox{Co}_2`.
+   The second one is a type-2 vector :math:`v_2` such that
+   :math:`v_1 + v_2` has type 4. The stabilizer of that type-4 vector is
+   related to :math:`2^{11}.M_{24}`; it stabilizes a 12-dimensional
+   isotropic subspace :math:`Y` of :math:`V` (computed by the C
+   function ``xsp2co1_isotropic_type4_span``), in which all orbits are
+   small, and the remaining base vectors are taken from :math:`Y`.
+ * The *permutation* strategy works if :math:`\rho(a)` fixes a type-4
+   vector :math:`w`. Let :math:`g_0 \in G_{x0}` map the standard type-4
+   vector :math:`\Omega` to :math:`w`. Then the stabilizer of :math:`w`
+   in :math:`H` is mapped by :math:`g_0^{-1}` into the stabilizer
+   :math:`N_{x0} = 2^{1+24}.2^{11}.M_{24}` of :math:`\Omega`, and an
+   element of :math:`N_{x0}` is mapped to a permutation of 24 points in
+   :math:`M_{24}`. For every type-4 vector :math:`w'` fixed
+   by :math:`\rho(b)` and lying in the orbit of :math:`w` under :math:`H`
+   we choose :math:`s \in H` with :math:`w s = w'`. The conjugators are
+   then searched in the stabilizer of :math:`w` in two steps. A
+   backtrack search in a stabilizer chain of the image of that
+   stabilizer in :math:`S_{24}` (with pruning by cycle lengths) yields
+   the permutation part. The remaining group :math:`2^{1+24}.2^{11}`
+   acts on :math:`V` as an elementary abelian group of order at most
+   :math:`2^{11}`; there we solve :math:`a g = g b` by running through
+   all matrices :math:`g` of that group. Elements found in this way
+   are completed by the second part of the algorithm described below.
+ * The *generic* strategy takes base vectors with large orbits.
+
+The nodes of the search tree below the different images of the first
+base vector are searched in turn, with a node limit that is doubled
+after each round, so that a huge subtree for a wrong image cannot block
+the search. Orbits of the stabilizers are computed by a breadth-first
+search that visits only the orbit of one vector, and not by
+computing the orbits of all vectors in :math:`V`, as long as the orbits
+are small.
+
+In the structured and the generic strategy the search proceeds as follows. Suppose that :math:`t` conjugates :math:`a` into
 :math:`b_i` and fixes :math:`v_0, \ldots, v_{i-1}`. Then :math:`t` maps
 :math:`v_l \cdot \rho(a)^j` to :math:`v_l \cdot \rho(b_i)^j`, so the
 image :math:`w` of :math:`v_i` satisfies linear equations that
@@ -191,8 +234,11 @@ in :math:`\mbox{Co}_1` centralizes :math:`\rho(a)`. Conjugation with
 :math:`c \in \tilde C` maps :math:`a q`, :math:`q \in Q`, to
 :math:`a q'` and acts on the vector part of :math:`q` as the affine map
 :math:`v \mapsto v \cdot \rho(c) + \mbox{vec}([a, c])`. So we find the
-vector part of :math:`c` by an orbit computation with class
-``Orbit_Lin2`` for affine maps. The remaining sign is corrected with
+vector part of :math:`c` by computing the orbit of the vector 0 under
+these affine maps with the C function ``affine_rep_2_24_orbit_bfs``,
+which stops as soon as the required vector has been reached. The
+C function ``affine_rep_2_24_orbit_word`` yields :math:`c` as a word
+in the generators. The remaining sign is corrected with
 random elements of the stabilizer of that vector in :math:`\tilde C`.
 Generators of :math:`\tilde C` are obtained from quotients of different
 conjugators found in randomized runs of the first part, and from
@@ -234,26 +280,28 @@ functions silently fall back to serial execution if processes cannot
 be started. The following was found by profiling the code; the
 timings are from a computer with two cores.
 
- * The time for building a stabilizer chain is almost completely spent
-   in method ``_finalize`` of class ``Orbit_Lin2`` (a union-find
-   computation in C over :math:`2^{24}` vectors, about 1 to 2 seconds
-   per orbit). Level :math:`i+1` of a chain needs the result of level
-   :math:`i`, so the levels are computed one after another. Therefore
-   ``order``, ``contains``, ``membership_slp`` and the construction of
-   the search structure in ``conjugate`` cannot be sped up with
-   processes. The same holds for the benchmark of ``_finalize``.
- * For ``conjugate``, running time varies strongly with the random
-   choices made in the search, for a few conjugacy classes. For one
-   hard element of order 4 we observed 39, 71 and more than 170 seconds
-   for the same input with different random choices. With
+ * The time for building a stabilizer chain is spent mainly in
+   computing orbits of the stabilizers on :math:`V`: the orbit of
+   :math:`H` itself on :math:`V` is computed with class ``Orbit_Lin2``
+   (method ``_finalize``, a C computation over :math:`2^{24}`
+   vectors, about 1 to 2 seconds), and the orbits of the stabilizers are
+   computed by a search that is vectorized with numpy. Level :math:`i+1`
+   of a chain needs the result of level :math:`i`, so the levels are
+   computed one after another. Therefore ``order``, ``contains``,
+   ``membership_slp`` and the construction of the search structure in
+   ``conjugate`` cannot be sped up with processes. The same holds for
+   the benchmark of ``_finalize``.
+ * For ``conjugate``, running time varies with the random
+   choices made in the search, for some conjugacy classes. With
    ``n_processes = p`` the :math:`p` processes run the complete search
-   independently with different random choices, the first definite
-   answer is used, and the other processes are terminated. A naive
-   split of the search tree into :math:`p` parts was tried first; it
-   was slower, since the dead ends of the tree are very unevenly
-   distributed. For easy elements parallel execution is slower than
-   serial execution, since each process builds its own search
-   structure: use it only for hard cases.
+   independently with different random choices and with different
+   orders of the strategies, the first definite answer is used, and the
+   other processes are terminated. A naive split of the search tree
+   into :math:`p` parts was tried first; it was slower, since the dead
+   ends of the tree are very unevenly distributed. For easy elements
+   parallel execution is slower than serial execution, since each
+   process builds its own search structure: use it only for hard
+   cases.
  * For ``centralizer``, the ``n_gen`` conjugations are distributed over
    the processes, while the calling process tests whether :math:`a` is
    in :math:`H`. Since the construction of the search structure is
@@ -287,10 +335,17 @@ Windows), a script that uses several processes must be protected with
 The following timings have been measured with one core of a Linux
 virtual machine. For :math:`H = G_{x0}` generated by three random
 elements the order :math:`2^{25} \cdot |\mbox{Co}_1|` is obtained in
-about 4 seconds. Finding a conjugator takes about 3 to 40 seconds,
-depending on the element; the centralizer of an element of order 23
-takes about 7 seconds. For small subgroups such as cyclic groups or
-subgroups of :math:`Q` all methods take less than a few seconds.
+about 4 seconds. Finding a conjugator takes about 0.2 to 7 seconds for
+most elements, including the construction of the search structure.
+Elements of even order, in particular of order 4, are harder than
+elements of odd order, and the times depend on the random choices.
+For an element of order 4 in class 4A of :math:`\mbox{Co}_1` (in the
+notation of the ATLAS), only the permutation strategy succeeds in
+reasonable time; it takes about 4 to 10 seconds, depending on the
+machine. Without that strategy this element exceeds the default limit
+``max_nodes``. The centralizer of an element of order 23 takes about
+7 seconds. For small subgroups such as cyclic groups or subgroups of
+:math:`Q` all methods take less than a few seconds.
 
 .. note::
 
