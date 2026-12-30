@@ -2518,6 +2518,17 @@ class Gx0Subgroup:
         an element of the Monster group that lies in :math:`G_{x0}`).
         At most 127 generators are supported.
 
+        Alternatively (experimental), ``generators`` may be a string.
+        Then it is the name of a subgroup of the Monster as in function
+        ``MM('r', name)``, e.g. ``'N_x0'`` or ``'B'``, and :math:`H` is
+        the intersection of that subgroup with :math:`G_{x0}`;
+        several names may be joined with ``'&'``. The generators are
+        computed by function ``named_subgroup_generators`` in module
+        ``mmgroup.general.gx0_named_subgroups``; this is fast for
+        groups with stored generators and may take up to a minute
+        for other groups, where random elements are added until the
+        order is correct. A ``ValueError`` is raised for a bad name.
+
     :param n_stab_gen: number of random Schreier generators computed
         for each stabilizer in the stabilizer chains used by
         method ``conjugate``. The default is sufficient for all
@@ -2563,6 +2574,12 @@ class Gx0Subgroup:
 
     def __init__(self, generators, n_stab_gen = 48, n_orbit_gen = 8,
                  max_nodes = 200000):
+        self.name = None
+        if isinstance(generators, str):
+            from mmgroup.general.gx0_named_subgroups import \
+                named_subgroup_generators
+            self.name = generators
+            generators = named_subgroup_generators(generators)
         gens = []
         for g in generators:
             if not isinstance(g, Xsp2_Co1):
@@ -2586,6 +2603,9 @@ class Gx0Subgroup:
         return self._gens
 
     def __repr__(self):
+        if self.name:
+            return "<Gx0Subgroup '%s' with %d generators>" % (
+                self.name, len(self._gens))
         return "<Gx0Subgroup with %d generators>" % len(self._gens)
 
     MAX_LABEL_ORBITS = 60000

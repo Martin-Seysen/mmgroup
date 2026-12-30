@@ -53,6 +53,63 @@ Example:
     print(H.order(), C.order())
 
 
+*Subgroups given by a name (experimental).*
+Instead of a list of generators, the constructor of class ``Gx0Subgroup``
+also accepts a string. This string is the name of a subgroup of the
+Monster, as in the description of the function ``MM('r', name)``; see
+section :ref:`random_MM_label` for the syntax of these names. The
+group :math:`H` is then the intersection of that subgroup with
+:math:`G_{x0}`; the generators of :math:`H` are available in the
+attribute ``generators``. This feature is experimental. Its interface
+may change, and the order of some of the groups has been checked only
+by random sampling; a warning is issued if the order of the group
+could not be verified. A ``ValueError`` is raised for an illegal name.
+
+Example, constructing the whole group :math:`G_{x0}`:
+
+.. code-block:: python
+
+    from mmgroup.general import Gx0Subgroup
+
+    H = Gx0Subgroup("G_x0")        # the group G_x0 itself
+    print(H.order())               # 139511839126336328171520000
+    print(len(H.generators))       # a few generators of H
+
+For clarity, the string should describe :math:`G_{x0}` or a subgroup
+of :math:`G_{x0}`. Several names can be joined with ``&``,
+as in ``"AutPL & B"``; the result is the intersection of the groups.
+Names of larger groups are also accepted, but then
+that group is silently intersected with :math:`G_{x0}`; e.g. ``"N_0"``
+gives the same group as ``"N_x0"``, and ``"B"`` gives the same group
+as ``"G_x0 & B"``. The group ``"G_x0 & B"`` has structure
+:math:`2^{24}.\mbox{Co}_2`; it is the intersection of :math:`G_{x0}`
+with the subgroup :math:`2.B` of the Monster, and its order
+is :math:`2^{24} \cdot |\mbox{Co}_2|`.
+
+The following names describe subgroups of :math:`G_{x0}`
+(the order of the group is given if it is known):
+
+ * ``"G_x0"`` (or ``"G_1"``): the group :math:`G_{x0} = 2^{1+24}.\mbox{Co}_1`,
+ * ``"N_x0"``: the group :math:`2^{1+24+11}.M_{24}`,
+   of order :math:`2^{36}\cdot |M_{24}|`,
+ * ``"N_x0_e"``: the subgroup of :math:`N_{x0}` of index 2 given by the
+   parity of the cocode part, of order :math:`2^{35}\cdot |M_{24}|`,
+ * ``"AutPL"``: the group :math:`2^{12}.M_{24}`,
+ * ``"AutPL_e"``: the subgroup of ``"AutPL"`` of index 2,
+ * ``"Q_x0"``: the normal subgroup :math:`2^{1+24}` of :math:`G_{x0}`.
+
+
+A subgroup of :math:`G_{x0}` is found as
+follows. Some groups are given by stored generators. For other names
+the program searches for a group from this list that is contained in
+the requested group, and adds random elements of the requested group.
+This may take about a minute for small intersections of the groups
+in the last list above. The implementation is in module
+``mmgroup.general.gx0_named_subgroups``.
+
+
+
+
 Mathematical background
 .......................
 
