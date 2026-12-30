@@ -86,6 +86,7 @@ DIM = 24
 IDENT = [1 << i for i in range(DIM)]
 VMASK = (1 << DIM) - 1
 ONE = Xsp2_Co1()
+_IDENTITY_ROWS = [1 << _i for _i in range(24)]
 NEG = Xsp2_Co1('x', 0x1000)      # the central element -1 of G_x0
 
 
@@ -2791,21 +2792,35 @@ class Gx0Subgroup:
         (i.e. ``a ** h == b`` in the notation of class ``MM``); or it
         returns ``None`` if no such element exists.
 
+        The method builds a search structure for ``a``, which depends
+        on the matrix of ``a`` on the Leech lattice mod 2 only. That
+        structure is cached in this object, so that later calls with the
+        same ``a`` (or an element with the same matrix) are much faster
+        than the first call. Parameter ``max_nodes`` of the constructor
+        limits the number of nodes visited in the search tree; if it is
+        exceeded then ``SearchLimitExceeded`` is raised.
+
+        If ``a`` is an element of :math:`Q_{x0}`, i.e. if its matrix on
+        the Leech lattice mod 2 is the identity, then the problem is
+        solved by an orbit computation for the generators of :math:`H`
+        on the Leech lattice mod 2, using the C functions in module
+        ``affine_rep_2_24``, instead of a search. This takes about
+        0.1 seconds.
+
         If ``n_processes`` is greater than one then that number of
         processes run the same search independently, each with its own
         random choices, see function ``set_n_processes`` in module
         ``mmgroup.general``; the default is the global setting. The
         first definite answer is used and the other processes are
-        terminated. This does not reduce the work, but the run time of
-        the search depends strongly on the random choices for some
-        elements, so the expected time of the fastest process is much
-        smaller than the expected time of a single process (the run
-        times observed for one hard case were 39, 71 and over 170
-        seconds). For easy cases it only costs process start-up time,
-        since every process has to build its own search structure.
+        terminated. This does not reduce the work. It helps only if the
+        run time of a single search depends strongly on its random
+        choices. Every process has to build its own search structure,
+        and the calling process does not cache it, so parallel runs are
+        slower than serial runs for repeated calls with the same ``a``.
         If the search structure for ``a`` is already cached in this
-        object then the search is done serially. Parameter
-        ``max_nodes`` applies to every process separately.
+        object, or if ``a`` is in :math:`Q_{x0}`, then the search is
+        done serially. Parameter ``max_nodes`` applies to every process
+        separately.
         """
         if not isinstance(a, Xsp2_Co1):
             a = Xsp2_Co1(a)
@@ -2815,12 +2830,89 @@ class Gx0Subgroup:
             return ONE
         if not self._gens:
             return None
+        if _mat_rows(a) == _IDENTITY_ROWS:
+            # ``a`` is in ``Q_x0``: this is an orbit problem on ``V``
+            done, h = self._conjugate_in_Q(a, b)
+            if done:
+                return h
         n = resolve_n_processes(n_processes)
         if n > 1 and not self._has_chain(a):
             done, h = self._conjugate_parallel(a, b, n)
             if done:
                 return h
         return self._search(a, b, self.max_nodes)
+
+    N_SIGN_Q = 200      # random elements for fixing a sign in ``Q_x0``
+
+    def _conjugate_in_Q(self, a, b):
+        r"""Conjugation of an element ``a`` of ``Q_x0`` in ``H``
+
+        This is used if the matrix of ``a`` on ``V`` is the identity, i.e.
+        if ``a`` lies in ``Q_x0``. Then ``h**-1 * a * h`` is in ``Q_x0``
+        for all ``h`` in ``H``, and its vector part is the image of the
+        vector part ``v`` of ``a`` under ``h``. So we first compute the
+        orbit of ``v`` under the generators of ``H`` with a breadth-first
+        search (C function ``affine_rep_2_24_orbit_bfs``). A word in the
+        generators that maps ``v`` to the vector part of ``b`` gives
+        an element ``c`` of ``H`` with ``c**-1 * a * c`` equal to ``b`` up
+        to a sign. If the sign is wrong then we multiply ``c`` with random
+        elements of ``H`` that fix the vector part of ``b``.
+
+        Return a pair ``(done, h)``. If ``done`` is ``False`` then this
+        method cannot handle the case and the caller has to use the
+        general search. Otherwise ``h`` is the conjugator or ``None``.
+        As in the general search, ``None`` is correct with high
+        probability only if the sign cannot be fixed.
+        """
+        gens = self._gens
+        n_gen = len(gens)
+        if n_gen > 254:
+            return False, None
+        if _mat_rows(b) != _IDENTITY_ROWS:
+            return True, None
+        va, vb = _q_vector(a), _q_vector(b)
+        pM = np.array([r for g in gens for r in _mat_rows(g)],
+                      dtype = np.uint32)
+        pd = np.zeros(n_gen, dtype = np.uint32)
+        tab = np.zeros(1 << DIM, dtype = np.uint8)
+        n_vis = np.zeros(1, dtype = np.uint32)
+        res = affine_rep_2_24_orbit_bfs(pM, pd, n_gen, va, 0xffffffff,
+                                        tab, n_vis)
+        if res < 0:
+            raise ValueError("Orbit search failed with code %d" % res)
+        if not tab[vb]:
+            return True, None
+        pw = np.zeros(1 << 12, dtype = np.uint8)
+
+        def element(x):
+            """Return ``c`` in ``H`` with ``va * c == x``"""
+            nonlocal pw
+            while True:
+                k = affine_rep_2_24_orbit_word(pM, pd, n_gen, va, x, tab,
+                                               pw, len(pw))
+                if k != -4:
+                    break
+                pw = np.zeros(2 * len(pw), dtype = np.uint8)
+            if k < 0:
+                raise ValueError("Word search failed with code %d" % k)
+            c = ONE
+            for j in pw[:k].tolist():
+                c = c * gens[j]
+            return c
+
+        c = element(vb)
+        if c**-1 * a * c == b:
+            return True, c
+        for _ in range(self.N_SIGN_Q):
+            g = self.rand()
+            x = _vecmat(vb, _mat_rows(g))
+            # ``z`` fixes ``vb``: ``vb * g == x``, then back to ``va``
+            # and forward to ``vb``
+            z = g * element(x)**-1 * c
+            h = c * z
+            if h**-1 * a * h == b:
+                return True, h
+        return True, None
 
     _ORDERS = [(True, 'perm', False), ('perm', True, False),
                (False, 'perm', True)]

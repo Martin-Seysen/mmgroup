@@ -547,3 +547,42 @@ def test_conjugate_class_4A():
     H.clear_cache()
     h = H.conjugate(a, b)
     assert h is not None and h**-1 * a * h == b
+
+
+#####################################################################
+# Conjugation of elements of Q_x0
+#####################################################################
+
+@pytest.mark.general
+def test_conjugate_in_Q():
+    # For ``a`` in ``Q_x0`` the conjugation is an orbit problem on ``V``
+    H = Gx0Subgroup([Xsp2_Co1('r', 'G_x0') for _ in range(3)])
+    a = Xsp2_Co1('x_0x111*d_0x7db')       # order 4, type-3 vector
+    assert a.order() == 4
+    for b in [a**-1, a]:
+        c = H.conjugate(a, b)
+        assert c is not None and c**-1 * a * c == b
+    for _ in range(3):
+        h = H.rand()
+        b = h**-1 * a * h
+        c = H.conjugate(a, b)
+        assert c is not None and c**-1 * a * c == b
+    # ``b`` not in ``Q_x0``: not conjugate to ``a``
+    assert H.conjugate(a, Xsp2_Co1('r', 'G_x0')) is None
+    # ``b`` in ``Q_x0`` with a vector of a different type: not conjugate
+    while True:
+        b = Xsp2_Co1('r', 'Q_x0')
+        if gx0.gen_leech2_type(gx0._q_vector(b)) != 3:
+            break
+    assert H.conjugate(a, b) is None
+    # a subgroup of ``N_x0``, and a conjugate of ``a`` by an element
+    # of ``G_x0`` outside that subgroup (usually no conjugator in ``H``)
+    Hn = Gx0Subgroup([Xsp2_Co1('r', 'N_x0') for _ in range(3)])
+    h = Hn.rand()
+    b = h**-1 * a * h
+    c = Hn.conjugate(a, b)
+    assert c is not None and c**-1 * a * c == b
+    g = Xsp2_Co1('r', 'G_x0')
+    b = g**-1 * a * g
+    c = Hn.conjugate(a, b)
+    assert c is None or c**-1 * a * c == b

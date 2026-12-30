@@ -247,6 +247,19 @@ generators of :math:`K`.
 Every result of method ``conjugate`` is verified, i.e.
 :math:`h^{-1} a h = b` is checked in :math:`G_{x0}`.
 
+If :math:`a` lies in :math:`Q_{x0}`, i.e. if :math:`\rho(a)` is the
+identity, then :math:`h^{-1} a h` lies in :math:`Q_{x0}` for all
+:math:`h \in H`, and its vector part is the image of the vector part
+of :math:`a` under :math:`h`. In this case the search with a stabilizer
+chain is not used. Instead, the orbit of the vector part of :math:`a`
+under the generators of :math:`H` is computed with the C function
+``affine_rep_2_24_orbit_bfs``, and the C function
+``affine_rep_2_24_orbit_word`` yields an element :math:`c` of :math:`H`
+that maps it to the vector part of :math:`b`. If the sign of
+:math:`c^{-1} a c` is wrong, then :math:`c` is multiplied with random
+elements of :math:`H` that fix the vector part of :math:`b`. This takes
+about 0.1 seconds.
+
 *Centralizer.*
 For :math:`a \in G_{x0}` the centralizer of :math:`a` in :math:`H` is
 the stabilizer of :math:`a` under the conjugation action of :math:`H`.
@@ -291,17 +304,18 @@ timings are from a computer with two cores.
    ``membership_slp`` and the construction of the search structure in
    ``conjugate`` cannot be sped up with processes. The same holds for
    the benchmark of ``_finalize``.
- * For ``conjugate``, running time varies with the random
-   choices made in the search, for some conjugacy classes. With
+ * For ``conjugate``, parallel execution only helps if the running time
+   of a single search depends strongly on its random choices. With
    ``n_processes = p`` the :math:`p` processes run the complete search
-   independently with different random choices and with different
-   orders of the strategies, the first definite answer is used, and the
-   other processes are terminated. A naive split of the search tree
-   into :math:`p` parts was tried first; it was slower, since the dead
-   ends of the tree are very unevenly distributed. For easy elements
-   parallel execution is slower than serial execution, since each
-   process builds its own search structure: use it only for hard
-   cases.
+   independently, with different random choices and different orders of
+   the strategies, and the first definite answer is used. Every
+   process builds its own search structure, which is often most of
+   the time; the calling process keeps no search structure for ``a``.
+   So parallel execution gives no gain for most elements, and it is
+   slower for repeated calls with the same :math:`a`, where one process
+   re-uses its cached search structure. Use ``n_processes = 1`` (the
+   default) for repeated conjugations. Elements of :math:`Q_{x0}` are
+   always conjugated serially.
  * For ``centralizer``, the ``n_gen`` conjugations are distributed over
    the processes, while the calling process tests whether :math:`a` is
    in :math:`H`. Since the construction of the search structure is
@@ -346,6 +360,7 @@ machine. Without that strategy this element exceeds the default limit
 ``max_nodes``. The centralizer of an element of order 23 takes about
 7 seconds. For small subgroups such as cyclic groups or subgroups of
 :math:`Q` all methods take less than a few seconds.
+Conjugating elements of :math:`Q_{x0}` takes about 0.1 seconds.
 
 .. note::
 
