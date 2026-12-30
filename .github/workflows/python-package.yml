@@ -15,7 +15,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
         CIBW_ARCHS_MACOS: "x86_64"
-        CIBW_SKIP: "pp* *musllinux*"
+        CIBW_SKIP: "*musllinux*"
         CIBW_BUILD_VERBOSITY: 1
     timeout-minutes: 120
     strategy:
@@ -26,10 +26,10 @@ jobs:
     steps:
       # A reasonable refernce for the current checkout and python version is:
       # https://github.com/actions/setup-python
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Used to host cibuildwheel
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
             python-version: '3.x'
      
@@ -39,7 +39,7 @@ jobs:
       - name: Build wheels
         run: python3 -m cibuildwheel --output-dir wheelhouse
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: wheels-${{ matrix.os }}
           path: ./wheelhouse/*.whl
@@ -50,7 +50,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
         CIBW_ARCHS_MACOS: "x86_64"
-        CIBW_SKIP: "pp* *musllinux* cp315*"
+        CIBW_SKIP: "*musllinux* cp315*"
         CIBW_BUILD_VERBOSITY: 1
         ARCHFLAGS: "-arch x86_64 -arch arm64"
         CIBW_ENVIRONMENT: "CFLAGS='-arch x86_64 -arch arm64' LDFLAGS='-arch x86_64 -arch arm64'"
@@ -63,10 +63,10 @@ jobs:
     steps:
       # A reasonable refernce for the current checkout and python version is:
       # https://github.com/actions/setup-python
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Used to host cibuildwheel
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
             python-version: '3.x'
             architecture: x64
@@ -77,7 +77,7 @@ jobs:
       - name: Build wheels
         run: python -m cibuildwheel --output-dir wheelhouse
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: wheels-${{ matrix.os }}-x64
           path: ./wheelhouse/*.whl
@@ -88,7 +88,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
         CIBW_ARCHS_MACOS: "arm64"
-        CIBW_SKIP: "pp* *musllinux* cp315*"
+        CIBW_SKIP: "*musllinux* cp315*"
         CIBW_BUILD_VERBOSITY: 1
         ARCHFLAGS: "-arch x86_64 -arch arm64"
         CIBW_ENVIRONMENT: "CFLAGS='-arch x86_64 -arch arm64' LDFLAGS='-arch x86_64 -arch arm64'"
@@ -101,10 +101,10 @@ jobs:
     steps:
       # A reasonable refernce for the current checkout and python version is:
       # https://github.com/actions/setup-python
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Used to host cibuildwheel
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
             python-version: '3.x'
             architecture: arm64
@@ -115,7 +115,7 @@ jobs:
       - name: Build wheels
         run: python -m cibuildwheel --output-dir wheelhouse
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: wheels-${{ matrix.os }}-arm64
           path: ./wheelhouse/*.whl
@@ -132,10 +132,10 @@ jobs:
         os: [windows-latest]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Used to host cibuildwheel
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.x'
       
@@ -149,7 +149,7 @@ jobs:
       - name: Build wheels
         run: python -m cibuildwheel --output-dir wheelhouse
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: wheels-${{ matrix.os }}
           path: ./wheelhouse/*.whl
@@ -161,9 +161,9 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
             python-version: '3.x'
 
@@ -173,7 +173,7 @@ jobs:
       - name: Build sdist
         run: python3 -m build --sdist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: sdist
           path: ./dist/*.tar.gz
